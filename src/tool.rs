@@ -276,7 +276,7 @@ impl LspTool {
         }
 
         if self.config.require_invocation_grants || !invocation.granted_capabilities.is_empty() {
-            let mut inv_caps =
+            let inv_caps =
                 capability_set_from_specs(&invocation.granted_capabilities, self.config.workspace_scope);
             if !inv_caps.flags.process_spawn {
                 return Err(LspError::CapabilityDenied {
@@ -290,8 +290,6 @@ impl LspTool {
                     reason: "invocation lacks granted `FsRead` capability".to_owned(),
                 });
             }
-            // Ensure parent allows delegating to the child language server subprocess.
-            inv_caps.flags.delegate = true;
             if self.config.parent_capabilities.is_none() {
                 let auth_domain = AuthorizationDomain::new(format!(
                     "oms-tool-lsp-s{}",

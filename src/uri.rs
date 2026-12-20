@@ -50,11 +50,20 @@ impl WorkspaceRoot {
         path_to_file_uri(&self.lexical_root)
     }
 
+    /// Return the cached canonical workspace root, lazily re-canonicalizing `lexical_root`
+    /// if the directory was created after [`WorkspaceRoot::new`] ran.
+    fn effective_canonical_root(&self) -> Option<PathBuf> {
+        self.canonical_root
+            .clone()
+            .or_else(|| std::fs::canonicalize(&self.lexical_root).ok())
+    }
+
     /// Validate an input argument (either a `file://` URI or a relative/absolute file path)
     /// and return `(canonical_file_uri, normalized_abs_path, workspace_relative_slash_path)`.
     ///
     /// Fails closed with [`LspError::OutsideWorkspace`] if the path uses `..`, uses a
-    /// non-`file://` scheme, resolves outside `workspace_root`, or escapes via symlink.
+    /// non-`file://` scheme, resolves outside `workspace_root`, or escapes via symlink
+    /// (including dangling symlinks).
     pub fn resolve_contained(&self, raw_uri_or_path: &str) -> Result<ContainedUri, LspError> {
         let trimmed = raw_uri_or_path.trim();
         if trimmed.is_empty() {
@@ -92,13 +101,15 @@ impl WorkspaceRoot {
             }
         };
 
+        let canon_root = self.effective_canonical_root();
+
         // Check lexical containment first (`Path::starts_with` compares whole path components).
         let (effective_root, effective_path) =
             if candidate_path.starts_with(&self.lexical_root) {
                 (&self.lexical_root, candidate_path)
-            } else if let Some(ref canon_root) = self.canonical_root {
-                if candidate_path.starts_with(canon_root) {
-                    (canon_root, candidate_path)
+            } else if let Some(ref cr) = canon_root {
+                if candidate_path.starts_with(cr) {
+                    (cr, candidate_path)
                 } else {
                     return Err(LspError::OutsideWorkspace {
                         target: raw_uri_or_path.to_owned(),
@@ -120,9 +131,14 @@ impl WorkspaceRoot {
                 });
             };
 
-        // If workspace exists on disk, verify no existing ancestor symlink escapes canonical root.
-        if let Some(ref canon_root) = self.canonical_root {
-            verify_no_symlink_escape(&effective_path, canon_root, raw_uri_or_path)?;
+        // If workspace exists on disk, verify no existing or dangling symlink escapes canonical root.
+        if let Some(ref cr) = canon_root {
+            verify_no_symlink_escape(
+                &effective_path,
+                effective_root,
+                cr,
+                raw_uri_or_path,
+            )?;
         }
 
         let rel_path = effective_path
@@ -152,7 +168,8 @@ impl WorkspaceRoot {
     ///
     /// Requires an explicit `file://` URI contained within `workspace_root`, forbids `..`,
     /// forbids editing the workspace root directory itself, and forbids `.git` metadata paths
-    /// (such as `.git/config` or `.git/hooks/*`).
+    /// (such as `.git/config` or `.git/hooks/*`) on BOTH lexical and canonicalized paths so
+    /// intra-workspace symlinks cannot target `.git` metadata.
     pub fn validate_edit_target_uri(&self, raw_uri: &str) -> Result<ContainedUri, LspError> {
         let trimmed = raw_uri.trim();
         if !trimmed.starts_with("file://") {
@@ -167,15 +184,29 @@ impl WorkspaceRoot {
                 "WorkspaceEdit target cannot be the workspace root directory itself".to_owned(),
             ));
         }
-        for segment in contained.relative_path.split('/') {
-            if segment.eq_ignore_ascii_case(".git") {
-                return Err(LspError::ProtectedWorkspacePath {
+        check_no_git_segment(&contained.relative_path, raw_uri)?;
+
+        if let Some(canon_root) = self.effective_canonical_root() {
+            let canon_full = resolve_canonical_with_tail(&contained.abs_path, &canon_root, raw_uri)?;
+            let canon_rel = canon_full.strip_prefix(&canon_root).map_err(|_| {
+                LspError::OutsideWorkspace {
                     target: raw_uri.to_owned(),
-                    reason: "WorkspaceEdit proposals targeting `.git` metadata are forbidden"
-                        .to_owned(),
-                });
+                    reason: format!(
+                        "canonicalized target `{}` is outside canonical workspace root `{}`",
+                        canon_full.display(),
+                        canon_root.display()
+                    ),
+                }
+            })?;
+            let canon_rel_slash = components_to_slash_string(canon_rel);
+            if canon_rel_slash.is_empty() {
+                return Err(LspError::InvalidWorkspaceEdit(
+                    "WorkspaceEdit target canonicalizes to workspace root directory".to_owned(),
+                ));
             }
+            check_no_git_segment(&canon_rel_slash, raw_uri)?;
         }
+
         Ok(contained)
     }
 }
@@ -319,33 +350,115 @@ fn normalize_relative_no_parent(path: &Path, label: &str) -> Result<PathBuf, Lsp
     Ok(normalized)
 }
 
+fn check_no_git_segment(relative_slash: &str, raw_uri: &str) -> Result<(), LspError> {
+    for segment in relative_slash.split('/') {
+        if segment.eq_ignore_ascii_case(".git") {
+            return Err(LspError::ProtectedWorkspacePath {
+                target: raw_uri.to_owned(),
+                reason: "WorkspaceEdit proposals targeting `.git` metadata are forbidden"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn verify_no_symlink_escape(
     candidate: &Path,
+    effective_root: &Path,
     canonical_root: &Path,
     label: &str,
 ) -> Result<(), LspError> {
     let mut cursor: Option<&Path> = Some(candidate);
     while let Some(p) = cursor {
-        if p.exists() {
-            let canon = std::fs::canonicalize(p).map_err(|e| LspError::OutsideWorkspace {
-                target: label.to_owned(),
-                reason: format!("failed canonicalizing `{}`: {e}", p.display()),
-            })?;
-            if !canon.starts_with(canonical_root) {
+        if p == effective_root || p == canonical_root {
+            break;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                let canon = std::fs::canonicalize(p).map_err(|e| {
+                    let kind = if meta.file_type().is_symlink() {
+                        "dangling or unresolvable symlink"
+                    } else {
+                        "failed canonicalizing path"
+                    };
+                    LspError::OutsideWorkspace {
+                        target: label.to_owned(),
+                        reason: format!("{kind} `{}`: {e}", p.display()),
+                    }
+                })?;
+                if !canon.starts_with(canonical_root) {
+                    return Err(LspError::OutsideWorkspace {
+                        target: label.to_owned(),
+                        reason: format!(
+                            "symlink escapes workspace root (`{}` -> `{}`)",
+                            p.display(),
+                            canon.display()
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
                 return Err(LspError::OutsideWorkspace {
                     target: label.to_owned(),
-                    reason: format!(
-                        "symlink escapes workspace root (`{}` -> `{}`)",
-                        p.display(),
-                        canon.display()
-                    ),
+                    reason: format!("failed inspecting path `{}`: {err}", p.display()),
                 });
             }
-            return Ok(());
         }
         cursor = p.parent();
     }
     Ok(())
+}
+
+fn resolve_canonical_with_tail(
+    candidate: &Path,
+    canonical_root: &Path,
+    label: &str,
+) -> Result<PathBuf, LspError> {
+    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: Option<&Path> = Some(candidate);
+    while let Some(p) = cursor {
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => {
+                let mut canon =
+                    std::fs::canonicalize(p).map_err(|e| LspError::OutsideWorkspace {
+                        target: label.to_owned(),
+                        reason: format!(
+                            "failed canonicalizing `{}` (possible dangling symlink): {e}",
+                            p.display()
+                        ),
+                    })?;
+                if !canon.starts_with(canonical_root) {
+                    return Err(LspError::OutsideWorkspace {
+                        target: label.to_owned(),
+                        reason: format!(
+                            "symlink escapes workspace root (`{}` -> `{}`)",
+                            p.display(),
+                            canon.display()
+                        ),
+                    });
+                }
+                for seg in missing_segments.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Ok(canon);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = p.file_name() {
+                    missing_segments.push(name.to_os_string());
+                }
+                cursor = p.parent();
+            }
+            Err(err) => {
+                return Err(LspError::OutsideWorkspace {
+                    target: label.to_owned(),
+                    reason: format!("failed inspecting `{}`: {err}", p.display()),
+                });
+            }
+        }
+    }
+    Ok(candidate.to_path_buf())
 }
 
 fn components_to_slash_string(rel: &Path) -> String {

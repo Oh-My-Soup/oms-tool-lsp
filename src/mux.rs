@@ -159,6 +159,7 @@ enum SupervisedProcess {
     Confined(Arc<Mutex<Option<ConfinedChild>>>),
     CleanEnv {
         child: Mutex<Option<tokio::process::Child>>,
+        pgid: Option<u32>,
     },
     ExternalStreams,
 }
@@ -296,6 +297,7 @@ impl LspMuxClient {
             pid,
             SupervisedProcess::CleanEnv {
                 child: Mutex::new(Some(child)),
+                pgid: pid,
             },
         ))
     }
@@ -947,13 +949,15 @@ impl LspMuxClient {
                 .map_err(|e| LspError::Protocol(format!("invalid DocumentSymbol[]: {e}")))?;
             Ok(DocumentSymbolsResult::Hierarchical(syms))
         } else {
-            let syms: Vec<SymbolInformation> = serde_json::from_value(resp)
+            let raw_syms: Vec<SymbolInformation> = serde_json::from_value(resp)
                 .map_err(|e| LspError::Protocol(format!("invalid SymbolInformation[]: {e}")))?;
+            let syms = self.filter_contained_symbols(raw_syms);
             Ok(DocumentSymbolsResult::Flat(syms))
         }
     }
 
-    /// 9. `workspace_symbols`: Query `workspace/symbol`.
+    /// 9. `workspace_symbols`: Query `workspace/symbol`, filtering out any symbol whose
+    /// `location.uri` resolves outside the authorized workspace root.
     pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<SymbolInformation>, LspError> {
         let resp = self
             .send_request("workspace/symbol", json!({ "query": query }))
@@ -961,8 +965,20 @@ impl LspMuxClient {
         if resp.is_null() {
             return Ok(Vec::new());
         }
-        serde_json::from_value::<Vec<SymbolInformation>>(resp)
-            .map_err(|e| LspError::Protocol(format!("invalid workspace/symbol response: {e}")))
+        let raw_syms = serde_json::from_value::<Vec<SymbolInformation>>(resp)
+            .map_err(|e| LspError::Protocol(format!("invalid workspace/symbol response: {e}")))?;
+        Ok(self.filter_contained_symbols(raw_syms))
+    }
+
+    fn filter_contained_symbols(&self, syms: Vec<SymbolInformation>) -> Vec<SymbolInformation> {
+        let mut out = Vec::with_capacity(syms.len());
+        for mut sym in syms {
+            if let Ok(contained) = self.workspace.resolve_contained(&sym.location.uri) {
+                sym.location.uri = contained.uri;
+                out.push(sym);
+            }
+        }
+        out
     }
 
     /// 10. `code_action`: Query `textDocument/codeAction` and convert every embedded `WorkspaceEdit`
@@ -1151,8 +1167,11 @@ impl LspMuxClient {
                         .map_err(|e| LspError::Io(format!("ConfinedChild::kill_tree failed: {e}")))?;
                 }
             }
-            SupervisedProcess::CleanEnv { child } => {
+            SupervisedProcess::CleanEnv { child, pgid } => {
                 if let Some(mut c) = child.lock().await.take() {
+                    if let Some(group_id) = *pgid {
+                        signal_process_group_kill(group_id);
+                    }
                     let _ = c.kill().await;
                     let _ = c.wait().await;
                 }
@@ -1207,17 +1226,49 @@ impl LspMuxClient {
 
 impl Drop for LspMuxClient {
     fn drop(&mut self) {
-        if let SupervisedProcess::Confined(ref slot) = self.process {
-            if let Ok(mut guard) = slot.try_lock() {
-                if let Some(ref mut child) = *guard {
-                    let _ = child.start_kill_tree();
+        match self.process {
+            SupervisedProcess::Confined(ref slot) => {
+                if let Ok(mut guard) = slot.try_lock() {
+                    if let Some(ref mut child) = *guard {
+                        let _ = child.start_kill_tree();
+                    }
                 }
             }
+            SupervisedProcess::CleanEnv { ref child, pgid } => {
+                if let Ok(mut guard) = child.try_lock() {
+                    if let Some(ref mut c) = *guard {
+                        if let Some(group_id) = pgid {
+                            signal_process_group_kill(group_id);
+                        }
+                        let _ = c.start_kill();
+                    }
+                }
+            }
+            SupervisedProcess::ExternalStreams => {}
         }
         if let Ok(mut guard) = self.reader_task.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
             }
+        }
+    }
+}
+
+fn signal_process_group_kill(pgid: u32) {
+    if pgid == 0 {
+        return;
+    }
+    let target = format!("-{pgid}");
+    for bin in ["/usr/bin/kill", "/bin/kill", "kill"] {
+        if std::process::Command::new(bin)
+            .args(["-s", "KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return;
         }
     }
 }

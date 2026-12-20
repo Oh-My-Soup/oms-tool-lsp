@@ -943,3 +943,207 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
         .expect("wait child");
     assert!(status.success());
 }
+
+// ============================================================================
+// Security Regression Tests (C3, H10, M2)
+// ============================================================================
+
+#[test]
+fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
+    use oms_tool_lsp::{path_to_file_uri, WorkspaceRoot};
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_path = tmp.path().join("workspace");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("create outside");
+
+    // 1. Construct WorkspaceRoot BEFORE `ws_path` exists on disk -> canonical_root starts `None`,
+    // then lazily re-canonicalizes once `ws_path` is created!
+    let ws = WorkspaceRoot::new(&ws_path).expect("WorkspaceRoot::new before dir creation");
+    std::fs::create_dir_all(ws_path.join(".git/hooks")).expect("create .git/hooks");
+
+    // Existing symlink escaping outside workspace MUST be caught by lazy re-canonicalization!
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&outside_file, "secret").expect("write outside");
+    let escape_link = ws_path.join("escape.rs");
+    symlink(&outside_file, &escape_link).expect("symlink outside");
+    assert!(
+        matches!(
+            ws.resolve_contained("escape.rs"),
+            Err(LspError::OutsideWorkspace { .. })
+        ),
+        "symlink escape must be caught even when WorkspaceRoot was constructed before dir existed"
+    );
+
+    // 2. Dangling symlink pointing outside workspace MUST fail closed (symlink_metadata catches it!)
+    let dangling_link = ws_path.join("dangling.rs");
+    symlink(outside_dir.join("nonexistent_target.rs"), &dangling_link).expect("dangling symlink");
+    assert!(
+        matches!(
+            ws.resolve_contained("dangling.rs"),
+            Err(LspError::OutsideWorkspace { .. })
+        ),
+        "dangling symlink must fail closed in resolve_contained"
+    );
+    let dangling_uri = path_to_file_uri(&dangling_link);
+    assert!(
+        matches!(
+            ws.validate_edit_target_uri(&dangling_uri),
+            Err(LspError::OutsideWorkspace { .. })
+        ),
+        "dangling symlink must fail closed in validate_edit_target_uri"
+    );
+
+    // 3. Intra-workspace symlink to `.git/hooks/pre-commit` (existing file) MUST be blocked!
+    let hook_target = ws_path.join(".git/hooks/pre-commit");
+    std::fs::write(&hook_target, "#!/bin/sh\n").expect("write pre-commit");
+    let hook_link = ws_path.join("hook");
+    symlink(&hook_target, &hook_link).expect("symlink to .git/hooks/pre-commit");
+    let hook_uri = path_to_file_uri(&hook_link);
+    assert!(
+        matches!(
+            ws.validate_edit_target_uri(&hook_uri),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ),
+        "intra-workspace symlink to .git/hooks/pre-commit must be blocked as ProtectedWorkspacePath"
+    );
+
+    // 4. Intra-workspace directory symlink to `.git/hooks` + new file inside it MUST also be blocked!
+    let hooks_dir_link = ws_path.join("hooks_dir");
+    symlink(ws_path.join(".git/hooks"), &hooks_dir_link).expect("symlink to .git/hooks dir");
+    let new_hook_uri = path_to_file_uri(&hooks_dir_link.join("post-checkout"));
+    assert!(
+        matches!(
+            ws.validate_edit_target_uri(&new_hook_uri),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ),
+        "new file beneath symlinked .git/hooks dir must be blocked as ProtectedWorkspacePath"
+    );
+}
+
+#[tokio::test]
+async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
+    use oms_tool_lsp::{path_to_file_uri, WorkspaceRoot};
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. LspTool invocation with ProcessSpawn + FsRead WITHOUT CapabilitySpec::Delegate MUST fail closed!
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+    );
+    let root_handle = ResourceHandleId::new("workspace-root").unwrap();
+    let lsp_handle = ResourceHandleId::new("lsp-server").unwrap();
+    let no_delegate_grants = vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![lsp_handle.clone()],
+            allow_network: false,
+        },
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints::default(),
+        },
+    ];
+
+    let err = tool
+        .execute(
+            make_invocation(1, serde_json::json!({ "op": "initialize" }), no_delegate_grants.clone()),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("LspTool without explicit CapabilitySpec::Delegate MUST fail closed");
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied when Delegate is missing, got {err:?}"
+    );
+
+    // Adding explicit CapabilitySpec::Delegate permits initialization!
+    let mut with_delegate_grants = no_delegate_grants;
+    with_delegate_grants.push(CapabilitySpec::Delegate {
+        max_depth: 1,
+        delegatable: vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: None,
+            constraints: FsConstraints::default(),
+        }],
+    });
+    let init_out = tool
+        .execute(
+            make_invocation(2, serde_json::json!({ "op": "initialize" }), with_delegate_grants),
+            make_ctx(2),
+        )
+        .await
+        .expect("LspTool with ProcessSpawn + FsRead + Delegate must succeed");
+    assert!(!init_out.is_error);
+    tool.shutdown_all().await;
+
+    // 2. `workspace_symbols` MUST filter out any server-returned `location.uri` outside the workspace!
+    let ws = WorkspaceRoot::new(tmp.path()).expect("workspace root");
+    let inside_uri = path_to_file_uri(&tmp.path().join("src/lib.rs"));
+    let (client_read, mut server_write) = tokio::io::duplex(8192);
+    let (mut server_read, client_write) = tokio::io::duplex(8192);
+
+    let inside_uri_clone = inside_uri.clone();
+    let mock_server_task = tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(&mut server_read);
+        while let Ok(Some(req)) = oms_tool_lsp::read_lsp_frame(
+            &mut reader,
+            oms_tool_lsp::DEFAULT_MAX_HEADER_BYTES,
+            oms_tool_lsp::DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        {
+            if let Some(id) = req.get("id") {
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": [
+                        {
+                            "name": "safe_fn",
+                            "kind": 12,
+                            "location": {
+                                "uri": inside_uri_clone,
+                                "range": {
+                                    "start": { "line": 0, "character": 0 },
+                                    "end": { "line": 0, "character": 7 }
+                                }
+                            }
+                        },
+                        {
+                            "name": "leaked_etc_passwd",
+                            "kind": 12,
+                            "location": {
+                                "uri": "file:///etc/passwd",
+                                "range": {
+                                    "start": { "line": 0, "character": 0 },
+                                    "end": { "line": 0, "character": 4 }
+                                }
+                            }
+                        }
+                    ]
+                });
+                let _ = oms_tool_lsp::write_lsp_frame(
+                    &mut server_write,
+                    &resp,
+                    oms_tool_lsp::DEFAULT_MAX_FRAME_BYTES,
+                )
+                .await;
+                break;
+            }
+        }
+    });
+
+    let cfg = LspClientConfig::for_workspace(tmp.path());
+    let client = LspMuxClient::from_streams(ws, client_read, client_write, None, cfg);
+    let syms = client
+        .workspace_symbols("safe")
+        .await
+        .expect("workspace_symbols");
+    assert_eq!(syms.len(), 1, "outside-workspace symbol URI must be filtered out");
+    assert_eq!(syms[0].name, "safe_fn");
+    assert_eq!(syms[0].location.uri, inside_uri);
+
+    let _ = mock_server_task.await;
+    client.shutdown().await.expect("shutdown");
+}
