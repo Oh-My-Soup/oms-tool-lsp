@@ -3,8 +3,9 @@ name = "oms-tool-lsp"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Confined LSP 3.17 JSON-RPC 2.0 multiplexer tool with transitive capability attenuation and immutable WorkspaceEditProposals for OMS v2 (RFC-0001 Phase 3)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-lsp"
+description = "Language Server Protocol tool for OMS"
 
 [[bin]]
 name = "oms-tool-lsp"
