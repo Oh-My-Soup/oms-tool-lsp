@@ -2,12 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use oms_contracts::{
+    BranchId, LogicalCallId, SessionId, ToolInvocation, ToolOutput, TurnId,
+};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
+};
 use oms_tool_lsp::{
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, Diagnostic, LspClientConfig, LspError,
-    LspMuxClient, Position, Range, WorkspaceRoot, path_to_file_uri, read_lsp_frame,
-    write_lsp_frame,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, Diagnostic, LSP_TOOL_ID, LspClientConfig,
+    LspError, LspMuxClient, LspTool, LspToolConfig, Position, Range, WorkspaceRoot,
+    path_to_file_uri, read_lsp_frame, write_lsp_frame,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -84,6 +91,33 @@ impl FakeServer {
         let initialized = self.next_message().await.expect("a notification");
         assert_eq!(initialized["method"], "initialized");
     }
+}
+
+/// A tool that uses `client` for its session.
+fn tool_with_client(server: &FakeServer, client: &Arc<LspMuxClient>) -> LspTool {
+    let config = LspToolConfig::new(server.workspace.path());
+    LspTool::with_seeded_client(config, SessionId::initial(), Arc::clone(client))
+}
+
+async fn call(tool: &LspTool, args: Value, cancel: CancelSignal) -> Result<ToolOutput, SdkError> {
+    let logical_call_id = LogicalCallId::new(1);
+    let invocation = ToolInvocation {
+        logical_call_id,
+        tool_id: LSP_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+        progress: ProgressReporter::noop(logical_call_id),
+        cancel,
+        earlier_settled: EarlierSettled::default(),
+    };
+    tool.execute(invocation, ctx).await
 }
 
 #[tokio::test]
@@ -176,6 +210,23 @@ async fn many_requests_at_once_are_all_answered() {
             .expect("the connection must stay open");
         assert_eq!(answer["id"], id);
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_call_does_not_wait_for_the_server() {
+    let (server, client) = FakeServer::connect(64 * 1024);
+    let tool = tool_with_client(&server, &Arc::new(client));
+    let (cancel, signal) = CancelSignal::channel();
+    let both = async {
+        tokio::join!(
+            call(&tool, json!({ "op": "workspace_symbols" }), signal),
+            async { cancel.send(true).expect("the call listens") },
+        )
+    };
+    let (result, ()) = timeout(DEADLINE, both)
+        .await
+        .expect("the call must end before the timeout of its request");
+    assert!(matches!(&result, Err(SdkError::Cancelled(_))), "{result:?}");
 }
 
 #[tokio::test]

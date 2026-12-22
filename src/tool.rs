@@ -705,8 +705,28 @@ impl Tool for LspTool {
             });
         }
 
+        let mut cancel = ctx.cancel.clone();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(SdkError::Cancelled(
+                "LSP call cancelled while it was running".to_owned(),
+            )),
+            result = self.run_on_server(&invocation, input, &ctx) => result,
+        }
+    }
+}
+
+impl LspTool {
+    /// Run a call on its server, which is started if necessary. The future can be dropped at any
+    /// time: a server that was left in an unknown state is replaced by the next call.
+    async fn run_on_server(
+        &self,
+        invocation: &ToolInvocation,
+        input: LspToolInput,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
         let server_index = self.select_server(&input)?;
-        let client = self.get_or_spawn_client(&invocation, server_index).await?;
+        let client = self.get_or_spawn_client(invocation, server_index).await?;
 
         // Ensure LSP session is initialized automatically before document/symbol requests.
         if input.op != LspOp::Initialize {
