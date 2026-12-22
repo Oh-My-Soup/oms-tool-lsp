@@ -197,6 +197,10 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            if text.contains("CRASH_SERVER") {
+                state.should_exit = true;
+                return Ok(());
+            }
             let diags = compute_diagnostics(&text);
             state.docs.insert(uri.clone(), MockDoc { version, text });
             let notif = json!({

@@ -181,3 +181,63 @@ async fn a_shutdown_wakes_up_everybody_who_waits() {
     diagnostics.expect_err("the connection has ended");
     shut_down.expect("shutdown");
 }
+
+#[tokio::test]
+async fn a_document_is_opened_once_and_changed_after_that() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let open = async |file: &str, language: &str| {
+        client
+            .did_open(file, Some(language), String::new())
+            .await
+            .expect("open")
+    };
+    open("a.rs", "rust").await;
+    open("a.rs", "rust").await;
+    open("a.rs", "plaintext").await;
+    client
+        .did_change("b.rs", String::new(), Some(5))
+        .await
+        .expect("a version makes a change possible without `did_open`");
+    client
+        .did_change("b.rs", String::new(), Some(i64::MAX))
+        .await
+        .expect_err("servers read versions with 32 bits");
+    client
+        .did_change("b.rs", String::new(), None)
+        .await
+        .expect("the refused version does not count");
+    drop(client);
+
+    let mut sent = Vec::new();
+    while let Some(message) = server.next_message().await {
+        let method = message["method"].as_str().expect("method").to_owned();
+        let version = message["params"]["textDocument"]["version"].as_i64();
+        sent.push((method, version));
+    }
+    let expected = [
+        ("textDocument/didOpen", Some(1)),
+        ("textDocument/didChange", Some(2)),
+        ("textDocument/didClose", None),
+        ("textDocument/didOpen", Some(3)),
+        ("textDocument/didOpen", Some(5)),
+        ("textDocument/didChange", Some(6)),
+    ];
+    assert_eq!(
+        sent,
+        expected.map(|(method, version)| (method.to_owned(), version))
+    );
+}
+
+#[tokio::test]
+async fn a_document_that_was_not_sent_does_not_count_as_open() {
+    let (_server, client) = FakeServer::connect(64 * 1024);
+    let error = client
+        .did_open("a.rs", None, "x".repeat(128 * 1024))
+        .await
+        .expect_err("larger than a frame");
+    assert!(matches!(error, LspError::FrameTooLarge { .. }), "{error:?}");
+    assert_eq!(
+        client.document_version("a.rs").await.expect("version"),
+        None
+    );
+}

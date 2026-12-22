@@ -6,6 +6,9 @@ use serde_json::json;
 use super::LspMuxClient;
 use crate::{error::LspError, uri::infer_language_id};
 
+/// The protocol counts versions with 32 bits. Servers end or ignore the change if one is larger.
+const MAX_VERSION: i64 = i32::MAX as i64;
+
 /// Writethrough tracked state for an open workspace document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDocumentState {
@@ -26,6 +29,9 @@ impl LspMuxClient {
 
     /// 2. `did_open`: Validate URI containment, track document at initial version (or bump on reopen),
     ///    and send `textDocument/didOpen`.
+    ///
+    /// A document that is open already gets a `textDocument/didChange`, because a server may be told
+    /// only once that it is open.
     pub async fn did_open(
         &self,
         uri_or_path: &str,
@@ -33,45 +39,41 @@ impl LspMuxClient {
         text: String,
     ) -> Result<OpenDocumentState, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
-        let lang = language_id.map_or_else(
-            || infer_language_id(&contained.abs_path).to_owned(),
-            str::to_owned,
-        );
-
-        let record = {
-            let mut docs = self.open_docs.lock().await;
-            let next_ver = docs
-                .get(&contained.uri)
-                .map_or(1, |prev| prev.version.saturating_add(1));
-            let state = OpenDocumentState {
-                uri: contained.uri.clone(),
-                relative_path: contained.relative_path.clone(),
-                language_id: lang.clone(),
-                version: next_ver,
-                text: text.clone(),
-            };
-            docs.insert(contained.uri.clone(), state.clone());
-            state
+        let language_id = language_id
+            .unwrap_or_else(|| infer_language_id(&contained.abs_path))
+            .to_owned();
+        let mut docs = self.open_docs.lock().await;
+        let previous = docs.get(&contained.uri);
+        let document = OpenDocumentState {
+            version: next_version(previous, None)?,
+            uri: contained.uri,
+            relative_path: contained.relative_path,
+            language_id,
+            text,
         };
-
-        self.send_notification(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": record.uri,
-                    "languageId": record.language_id,
-                    "version": record.version,
-                    "text": record.text,
-                }
-            }),
-        )
-        .await?;
-
-        Ok(record)
+        match previous {
+            Some(open) if open.language_id == document.language_id => {
+                self.send_change(&document).await?;
+            }
+            Some(_) => {
+                self.send_notification(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": document.uri } }),
+                )
+                .await?;
+                docs.remove(&document.uri);
+                self.send_open(&document).await?;
+            }
+            None => self.send_open(&document).await?,
+        }
+        docs.insert(document.uri.clone(), document.clone());
+        Ok(document)
     }
 
     /// 3. `did_change`: Validate URI containment, advance monotonic writethrough document version,
     ///    update tracked text, and send `textDocument/didChange`.
+    ///
+    /// With `explicit_version` the document need not be open. It is opened with that version then.
     pub async fn did_change(
         &self,
         uri_or_path: &str,
@@ -79,67 +81,81 @@ impl LspMuxClient {
         explicit_version: Option<i64>,
     ) -> Result<OpenDocumentState, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
-
-        let updated = {
-            let mut docs = self.open_docs.lock().await;
-            if let Some(prev) = docs.get(&contained.uri).cloned() {
-                let next_ver = match explicit_version {
-                    Some(requested) if requested > prev.version => requested,
-                    Some(requested) => {
-                        return Err(LspError::InvalidArgument(format!(
-                            "did_change version {requested} must be strictly greater than current version {}",
-                            prev.version
-                        )));
-                    }
-                    None => prev.version.saturating_add(1),
-                };
-                let state = OpenDocumentState {
-                    uri: prev.uri.clone(),
-                    relative_path: prev.relative_path,
-                    language_id: prev.language_id,
-                    version: next_ver,
-                    text: new_text,
-                };
-                docs.insert(prev.uri, state.clone());
-                state
-            } else {
-                let Some(ver) = explicit_version else {
-                    return Err(LspError::InvalidArgument(format!(
-                        "document `{}` must be opened via `did_open` before `did_change`",
-                        contained.relative_path
-                    )));
-                };
-                if ver < 1 {
-                    return Err(LspError::InvalidArgument(
-                        "explicit document version must be >= 1".to_owned(),
-                    ));
-                }
-                let state = OpenDocumentState {
-                    uri: contained.uri.clone(),
-                    relative_path: contained.relative_path,
-                    language_id: infer_language_id(&contained.abs_path).to_owned(),
-                    version: ver,
-                    text: new_text,
-                };
-                docs.insert(contained.uri, state.clone());
-                state
-            }
+        let mut docs = self.open_docs.lock().await;
+        let previous = docs.get(&contained.uri);
+        if previous.is_none() && explicit_version.is_none() {
+            return Err(LspError::InvalidArgument(format!(
+                "document `{}` must be opened via `did_open` before `did_change`",
+                contained.relative_path
+            )));
+        }
+        let document = OpenDocumentState {
+            version: next_version(previous, explicit_version)?,
+            language_id: previous.map_or_else(
+                || infer_language_id(&contained.abs_path).to_owned(),
+                |open| open.language_id.clone(),
+            ),
+            uri: contained.uri,
+            relative_path: contained.relative_path,
+            text: new_text,
         };
+        if previous.is_some() {
+            self.send_change(&document).await?;
+        } else {
+            self.send_open(&document).await?;
+        }
+        docs.insert(document.uri.clone(), document.clone());
+        Ok(document)
+    }
 
+    async fn send_open(&self, document: &OpenDocumentState) -> Result<(), LspError> {
+        self.send_notification(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": document.uri,
+                    "languageId": document.language_id,
+                    "version": document.version,
+                    "text": document.text,
+                }
+            }),
+        )
+        .await
+    }
+
+    async fn send_change(&self, document: &OpenDocumentState) -> Result<(), LspError> {
         self.send_notification(
             "textDocument/didChange",
             json!({
                 "textDocument": {
-                    "uri": updated.uri,
-                    "version": updated.version,
+                    "uri": document.uri,
+                    "version": document.version,
                 },
                 "contentChanges": [{
-                    "text": updated.text,
+                    "text": document.text,
                 }]
             }),
         )
-        .await?;
-
-        Ok(updated)
+        .await
     }
+}
+
+/// The requested version, or the one after `previous`.
+fn next_version(
+    previous: Option<&OpenDocumentState>,
+    requested: Option<i64>,
+) -> Result<i64, LspError> {
+    let current = previous.map_or(0, |open| open.version);
+    let version = requested.unwrap_or(current.saturating_add(1));
+    if version <= current {
+        return Err(LspError::InvalidArgument(format!(
+            "did_change version {version} must be strictly greater than current version {current}"
+        )));
+    }
+    if version > MAX_VERSION {
+        return Err(LspError::InvalidArgument(format!(
+            "document version {version} must not be greater than {MAX_VERSION}"
+        )));
+    }
+    Ok(version)
 }

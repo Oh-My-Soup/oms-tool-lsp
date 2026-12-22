@@ -132,6 +132,7 @@ pub struct LspMuxClient {
     principal: Option<Arc<LspServerPrincipal>>,
     config: LspClientConfig,
     connection: Arc<Connection>,
+    /// Held while the server is told about a change, so that it gets the versions in their order.
     open_docs: Mutex<BTreeMap<String, OpenDocumentState>>,
     /// Held during the handshake, so that calls at the same time wait for one.
     handshake: Mutex<Handshake>,
