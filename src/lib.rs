@@ -22,34 +22,33 @@ pub mod tool;
 pub mod types;
 pub mod uri;
 
+use std::sync::Arc;
+
 pub use authority::{
-    admit_lsp_capabilities, capability_set_from_specs, required_lsp_server_capabilities,
-    LspServerPrincipal, LSP_SERVER_PROGRAM_HANDLE, WORKSPACE_ROOT_HANDLE,
+    LSP_SERVER_PROGRAM_HANDLE, LspServerPrincipal, WORKSPACE_ROOT_HANDLE, admit_lsp_capabilities,
+    capability_set_from_specs, required_lsp_server_capabilities,
 };
 pub use error::LspError;
 pub use framing::{
-    encode_lsp_frame, parse_content_length, read_lsp_frame, write_lsp_frame,
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, encode_lsp_frame, parse_content_length,
+    read_lsp_frame, write_lsp_frame,
 };
 pub use mux::{
-    default_sanitized_lsp_env, DocumentSymbolsResult, LspClientConfig, LspInitializeResult,
-    LspMuxClient, OpenDocumentState, DEFAULT_LSP_REQUEST_TIMEOUT,
+    DEFAULT_LSP_REQUEST_TIMEOUT, DocumentSymbolsResult, LspClientConfig, LspInitializeResult,
+    LspMuxClient, OpenDocumentState, default_sanitized_lsp_env,
 };
-pub use oms_sdk::Tool as ToolExecutor;
-pub use tool::{LspExecutionMode, LspTool, LspToolConfig, LSP_TOOL_ID};
-pub use types::{
-     sort_and_validate_text_edits, CodeActionProposal, Diagnostic, DiagnosticSeverity,
-    DiagnosticsLedger, DocumentSymbol, FileDiagnosticsSnapshot, HoverInfo, Location, LocationLink,
-    Position, ProposedFileOperation, PublishDiagnosticsParams, Range, RawWorkspaceEdit,
-    SymbolInformation, TextEdit, WorkspaceEditProposal,
-};
-pub use uri::{file_uri_to_path, infer_language_id, path_to_file_uri, ContainedUri, WorkspaceRoot};
-
 use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::Arc;
+pub use oms_sdk::Tool as ToolExecutor;
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
+pub use tool::{LSP_TOOL_ID, LspExecutionMode, LspTool, LspToolConfig};
+pub use types::{
+    CodeActionProposal, Diagnostic, DiagnosticSeverity, DiagnosticsLedger, DocumentSymbol,
+    FileDiagnosticsSnapshot, HoverInfo, Location, LocationLink, Position, ProposedFileOperation,
+    PublishDiagnosticsParams, Range, RawWorkspaceEdit, SymbolInformation, TextEdit,
+    WorkspaceEditProposal, sort_and_validate_text_edits,
+};
+pub use uri::{ContainedUri, WorkspaceRoot, file_uri_to_path, infer_language_id, path_to_file_uri};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-lsp";

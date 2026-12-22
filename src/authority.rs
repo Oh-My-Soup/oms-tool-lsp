@@ -3,17 +3,23 @@
 //! (`oms_confinement::ConfinedChild::kill_tree`) for language server subprocesses
 //! (RFC-0001 v5 §4.3, R6, R15).
 
-use crate::error::LspError;
+use std::{
+    process::ExitStatus,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use oms_confinement::{ConfinedChild, ConfinementPolicy};
 use oms_contracts::{AuthorizationDomain, CapabilitySpec, SessionId};
 use oms_kernel::{
-    admit_capability, delegate_capabilities, AuthorityLayers, CapFlags, CapabilitySet, KernelError,
-    ResourceScope,
+    AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
+    delegate_capabilities,
 };
-use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tokio::sync::Mutex;
+
+use crate::error::LspError;
 
 /// Canonical program handle for language server binaries in `oms-module.toml` and `ToolDescriptor`.
 pub const LSP_SERVER_PROGRAM_HANDLE: &str = "lsp-server";

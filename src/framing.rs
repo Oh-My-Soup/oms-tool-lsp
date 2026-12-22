@@ -1,9 +1,10 @@
 //! Exact LSP 3.17 `Content-Length: <N>\r\n\r\n<UTF-8 JSON>` wire framing with strict
 //! pre-allocation size enforcement so oversized frames never cause OOM.
 
-use crate::error::LspError;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::error::LspError;
 
 /// Default hard cap on an LSP header block prior to `\r\n\r\n` (16 KiB).
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -177,8 +178,9 @@ pub fn parse_content_length(header_block: &str) -> Result<u64, LspError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tokio::io::BufReader;
+
+    use super::*;
 
     #[tokio::test]
     async fn roundtrips_valid_frame_and_rejects_oversize_before_alloc() {

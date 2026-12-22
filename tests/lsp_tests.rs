@@ -3,8 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode,
@@ -13,21 +21,16 @@ use oms_contracts::{
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_lsp::{
-    admit_lsp_capabilities, module_manifest_toml, DocumentSymbolsResult, LspClientConfig, LspError,
-    LspMuxClient, LspServerPrincipal, LspTool, LspToolConfig, Position, ProposedFileOperation,
-    Range, DEFAULT_MAX_FRAME_BYTES, LSP_TOOL_ID, MODULE_ID,
+    DEFAULT_MAX_FRAME_BYTES, DocumentSymbolsResult, LSP_TOOL_ID, LspClientConfig, LspError,
+    LspMuxClient, LspServerPrincipal, LspTool, LspToolConfig, MODULE_ID, Position,
+    ProposedFileOperation, Range, admit_lsp_capabilities, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
 
 fn mock_lsp_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_lsp_server"))
@@ -396,7 +399,11 @@ async fn test_3_malicious_lsp_server_workspace_edit_escapes_rejected_fail_closed
 
     client.initialize().await.expect("initialize");
     client
-        .did_open("src/app.rs", Some("rust"), "pub fn target() {}\n".to_owned())
+        .did_open(
+            "src/app.rs",
+            Some("rust"),
+            "pub fn target() {}\n".to_owned(),
+        )
         .await
         .expect("did_open");
 
@@ -527,7 +534,9 @@ async fn test_4_outside_workspace_did_open_and_traversal_rejected_before_reachin
         let err = client
             .did_open(bad, Some("rust"), "fn x() {}".to_owned())
             .await
-            .expect_err(&format!("target `{bad}` MUST be rejected before reaching LSP"));
+            .expect_err(&format!(
+                "target `{bad}` MUST be rejected before reaching LSP"
+            ));
         assert!(
             matches!(err, LspError::OutsideWorkspace { .. }),
             "expected OutsideWorkspace for `{bad}`, got {err:?}"
@@ -572,7 +581,10 @@ async fn test_5_transitive_oms_kernel_capability_attenuation_and_revocation_kill
         scope,
     )
     .expect_err("ungranted ProcessSpawn must be rejected by oms-kernel delegate_capabilities");
-    assert!(matches!(err_no_spawn, LspError::AuthorityAmplification { .. }));
+    assert!(matches!(
+        err_no_spawn,
+        LspError::AuthorityAmplification { .. }
+    ));
 
     // Case B: Parent lacks `fs_read` -> fails closed before spawn!
     let mut parent_no_read = full_parent_lsp_caps(scope);
@@ -585,7 +597,10 @@ async fn test_5_transitive_oms_kernel_capability_attenuation_and_revocation_kill
         scope,
     )
     .expect_err("ungranted FsRead must be rejected by oms-kernel delegate_capabilities");
-    assert!(matches!(err_no_read, LspError::AuthorityAmplification { .. }));
+    assert!(matches!(
+        err_no_read,
+        LspError::AuthorityAmplification { .. }
+    ));
 
     // Case C: Parent lacks `delegate` -> fails closed with DelegationDenied!
     let mut parent_no_delegate = full_parent_lsp_caps(scope);
@@ -626,7 +641,11 @@ async fn test_5_transitive_oms_kernel_capability_attenuation_and_revocation_kill
     }];
     let sdk_err = tool
         .execute(
-            make_invocation(1, serde_json::json!({ "op": "initialize" }), only_read_grant),
+            make_invocation(
+                1,
+                serde_json::json!({ "op": "initialize" }),
+                only_read_grant,
+            ),
             make_ctx(1),
         )
         .await
@@ -950,8 +969,9 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
 
 #[test]
 fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
-    use oms_tool_lsp::{path_to_file_uri, WorkspaceRoot};
     use std::os::unix::fs::symlink;
+
+    use oms_tool_lsp::{WorkspaceRoot, path_to_file_uri};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws_path = tmp.path().join("workspace");
@@ -1024,7 +1044,7 @@ fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
 
 #[tokio::test]
 async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
-    use oms_tool_lsp::{path_to_file_uri, WorkspaceRoot};
+    use oms_tool_lsp::{WorkspaceRoot, path_to_file_uri};
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // 1. LspTool invocation with ProcessSpawn + FsRead WITHOUT CapabilitySpec::Delegate MUST fail closed!
@@ -1048,7 +1068,11 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
 
     let err = tool
         .execute(
-            make_invocation(1, serde_json::json!({ "op": "initialize" }), no_delegate_grants.clone()),
+            make_invocation(
+                1,
+                serde_json::json!({ "op": "initialize" }),
+                no_delegate_grants.clone(),
+            ),
             make_ctx(1),
         )
         .await
@@ -1070,7 +1094,11 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
     });
     let init_out = tool
         .execute(
-            make_invocation(2, serde_json::json!({ "op": "initialize" }), with_delegate_grants),
+            make_invocation(
+                2,
+                serde_json::json!({ "op": "initialize" }),
+                with_delegate_grants,
+            ),
             make_ctx(2),
         )
         .await
@@ -1140,7 +1168,11 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
         .workspace_symbols("safe")
         .await
         .expect("workspace_symbols");
-    assert_eq!(syms.len(), 1, "outside-workspace symbol URI must be filtered out");
+    assert_eq!(
+        syms.len(),
+        1,
+        "outside-workspace symbol URI must be filtered out"
+    );
     assert_eq!(syms[0].name, "safe_fn");
     assert_eq!(syms[0].location.uri, inside_uri);
 

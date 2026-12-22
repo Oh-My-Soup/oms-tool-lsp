@@ -9,30 +9,38 @@
 //! - Immutable [`WorkspaceEditProposal`] construction on `rename` & `code_action` rejecting any
 //!   outside-workspace URI (`file:///etc/passwd`, `~/.bashrc`, `../escape.rs`) or protected `.git/` target.
 
-use crate::authority::LspServerPrincipal;
-use crate::error::LspError;
-use crate::framing::{
-    read_lsp_frame, write_lsp_frame, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES,
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsStr,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
-use crate::types::{
-    CodeActionProposal, Diagnostic, DiagnosticsLedger, DocumentSymbol, FileDiagnosticsSnapshot,
-    HoverInfo, Location, LocationLink, Position, PublishDiagnosticsParams, Range, RawWorkspaceEdit,
-    SymbolInformation, WorkspaceEditProposal,
-};
-use crate::uri::{infer_language_id, ContainedUri, WorkspaceRoot};
-use oms_confinement::{spawn_confined, ConfinedChild, ConfinementPolicy};
+
+use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsStr;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{oneshot, Mutex, Notify};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    sync::{Mutex, Notify, oneshot},
+};
+
+use crate::{
+    authority::LspServerPrincipal,
+    error::LspError,
+    framing::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, read_lsp_frame, write_lsp_frame},
+    types::{
+        CodeActionProposal, Diagnostic, DiagnosticsLedger, DocumentSymbol, FileDiagnosticsSnapshot,
+        HoverInfo, Location, LocationLink, Position, PublishDiagnosticsParams, Range,
+        RawWorkspaceEdit, SymbolInformation, WorkspaceEditProposal,
+    },
+    uri::{ContainedUri, WorkspaceRoot, infer_language_id},
+};
 
 /// Default per-request JSON-RPC timeout (15 seconds).
 pub const DEFAULT_LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -40,10 +48,7 @@ pub const DEFAULT_LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Sanitized environment allowlist passed to spawned language server subprocesses.
 pub fn default_sanitized_lsp_env(workspace_dir: &Path) -> Vec<(String, String)> {
     vec![
-        (
-            "PATH".to_owned(),
-            "/usr/local/bin:/usr/bin:/bin".to_owned(),
-        ),
+        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
         (
             "HOME".to_owned(),
             workspace_dir.to_string_lossy().into_owned(),
@@ -276,9 +281,12 @@ impl LspMuxClient {
         let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.kill_on_drop(true);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| LspError::Io(format!("failed spawning LSP server `{}`: {e}", program_path.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            LspError::Io(format!(
+                "failed spawning LSP server `{}`: {e}",
+                program_path.display()
+            ))
+        })?;
 
         let pid = child.id();
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -587,7 +595,10 @@ impl LspMuxClient {
         });
 
         let result = self.send_request("initialize", params).await?;
-        let capabilities = result.get("capabilities").cloned().unwrap_or_else(|| json!({}));
+        let capabilities = result
+            .get("capabilities")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let supports_pull_diagnostics = capabilities
             .get("diagnosticProvider")
             .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
@@ -793,7 +804,8 @@ impl LspMuxClient {
                     .await
                 {
                     if let Some(items_val) = resp.get("items") {
-                        if let Ok(diags) = serde_json::from_value::<Vec<Diagnostic>>(items_val.clone())
+                        if let Ok(diags) =
+                            serde_json::from_value::<Vec<Diagnostic>>(items_val.clone())
                         {
                             let doc_ver = self
                                 .open_docs
@@ -820,27 +832,26 @@ impl LspMuxClient {
                     .get(&contained.uri)
                     .map(|d| d.version);
                 let _ = self
-                    .wait_for_diagnostics(
-                        &contained.uri,
-                        expected_ver,
-                        Duration::from_millis(100),
-                    )
+                    .wait_for_diagnostics(&contained.uri, expected_ver, Duration::from_millis(100))
                     .await?;
             }
 
             let ledger = self.state.ledger.lock().await;
-            let snap = ledger.get(&contained.uri).cloned().unwrap_or(FileDiagnosticsSnapshot {
-                uri: contained.uri,
-                relative_path: contained.relative_path,
-                version: None,
-                diagnostics: Vec::new(),
-                fresh_messages: Vec::new(),
-                error_count: 0,
-                warning_count: 0,
-                info_count: 0,
-                hint_count: 0,
-                update_seq: ledger.update_seq(),
-            });
+            let snap = ledger
+                .get(&contained.uri)
+                .cloned()
+                .unwrap_or(FileDiagnosticsSnapshot {
+                    uri: contained.uri,
+                    relative_path: contained.relative_path,
+                    version: None,
+                    diagnostics: Vec::new(),
+                    fresh_messages: Vec::new(),
+                    error_count: 0,
+                    warning_count: 0,
+                    info_count: 0,
+                    hint_count: 0,
+                    update_seq: ledger.update_seq(),
+                });
             Ok(vec![snap])
         } else {
             let ledger = self.state.ledger.lock().await;
@@ -938,9 +949,9 @@ impl LspMuxClient {
         if resp.is_null() {
             return Ok(DocumentSymbolsResult::Hierarchical(Vec::new()));
         }
-        let arr = resp
-            .as_array()
-            .ok_or_else(|| LspError::Protocol("documentSymbol response must be an array".to_owned()))?;
+        let arr = resp.as_array().ok_or_else(|| {
+            LspError::Protocol("documentSymbol response must be an array".to_owned())
+        })?;
         if arr.is_empty() {
             return Ok(DocumentSymbolsResult::Hierarchical(Vec::new()));
         }
@@ -1041,8 +1052,8 @@ impl LspMuxClient {
 
             let edit_proposal = match item.get("edit") {
                 Some(edit_val) if !edit_val.is_null() => {
-                    let raw_edit: RawWorkspaceEdit =
-                        serde_json::from_value(edit_val.clone()).map_err(|e| {
+                    let raw_edit: RawWorkspaceEdit = serde_json::from_value(edit_val.clone())
+                        .map_err(|e| {
                             LspError::InvalidWorkspaceEdit(format!(
                                 "invalid WorkspaceEdit in codeAction `{title}`: {e}"
                             ))
@@ -1129,7 +1140,8 @@ impl LspMuxClient {
                     "params": Value::Null,
                 });
                 if let Some(ref mut writer) = *self.writer.lock().await {
-                    let _ = write_lsp_frame(writer, &shutdown_req, self.config.max_frame_bytes).await;
+                    let _ =
+                        write_lsp_frame(writer, &shutdown_req, self.config.max_frame_bytes).await;
                 }
                 let _ = rx.await;
                 let exit_notif = json!({
@@ -1161,10 +1173,9 @@ impl LspMuxClient {
         match &self.process {
             SupervisedProcess::Confined(slot) => {
                 if let Some(mut child) = slot.lock().await.take() {
-                    child
-                        .kill_tree()
-                        .await
-                        .map_err(|e| LspError::Io(format!("ConfinedChild::kill_tree failed: {e}")))?;
+                    child.kill_tree().await.map_err(|e| {
+                        LspError::Io(format!("ConfinedChild::kill_tree failed: {e}"))
+                    })?;
                 }
             }
             SupervisedProcess::CleanEnv { child, pgid } => {
@@ -1287,10 +1298,7 @@ async fn run_reader_loop<R>(
         match read_lsp_frame(&mut buf_reader, max_header_bytes, max_frame_bytes).await {
             Ok(Some(msg)) => {
                 let has_id = msg.get("id").is_some_and(|v| !v.is_null());
-                let method = msg
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
 
                 match (has_id, method) {
                     // Server -> Client request: respond with `result: null` so server never deadlocks.
@@ -1343,9 +1351,7 @@ async fn run_reader_loop<R>(
                 }
             }
             Ok(None) => {
-                break LatchedTransportFault::Closed(
-                    "LSP server closed stdout (EOF)".to_owned(),
-                );
+                break LatchedTransportFault::Closed("LSP server closed stdout (EOF)".to_owned());
             }
             Err(err) => {
                 break LatchedTransportFault::from_lsp_error(&err);
@@ -1368,13 +1374,17 @@ async fn run_reader_loop<R>(
 }
 
 fn parse_jsonrpc_u64_id(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
 }
 
 fn extract_jsonrpc_outcome(msg: Value) -> Result<Value, LspError> {
     if let Some(err_obj) = msg.get("error") {
         if !err_obj.is_null() {
-            let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+            let code = err_obj
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(-32603);
             let message = err_obj
                 .get("message")
                 .and_then(Value::as_str)

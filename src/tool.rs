@@ -2,14 +2,8 @@
 //! with transitive capability attenuation, per-session server isolation, fail-closed
 //! workspace URI containment, and immutable [`crate::types::WorkspaceEditProposal`]s.
 
-use crate::authority::{
-    admit_lsp_capabilities, capability_set_from_specs, required_lsp_server_capabilities,
-    LspServerPrincipal, LSP_SERVER_PROGRAM_HANDLE, WORKSPACE_ROOT_HANDLE,
-};
-use crate::error::LspError;
-use crate::framing::DEFAULT_MAX_FRAME_BYTES;
-use crate::mux::{DocumentSymbolsResult, LspClientConfig, LspMuxClient, DEFAULT_LSP_REQUEST_TIMEOUT};
-use crate::types::{Position, Range};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
@@ -21,11 +15,18 @@ use oms_kernel::{AuthorityLayers, CapabilitySet, ResourceScope};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Mutex;
+
+use crate::{
+    authority::{
+        LSP_SERVER_PROGRAM_HANDLE, LspServerPrincipal, WORKSPACE_ROOT_HANDLE,
+        admit_lsp_capabilities, capability_set_from_specs, required_lsp_server_capabilities,
+    },
+    error::LspError,
+    framing::DEFAULT_MAX_FRAME_BYTES,
+    mux::{DEFAULT_LSP_REQUEST_TIMEOUT, DocumentSymbolsResult, LspClientConfig, LspMuxClient},
+    types::{Position, Range},
+};
 
 /// Canonical tool identifier advertised by [`LspTool`].
 pub const LSP_TOOL_ID: &str = "lsp";
@@ -194,12 +195,9 @@ struct LspToolInput {
 
 impl LspToolInput {
     fn target_uri_or_file(&self, op_name: &str) -> Result<&str, LspError> {
-        self.uri
-            .as_deref()
-            .or(self.file.as_deref())
-            .ok_or_else(|| {
-                LspError::InvalidArgument(format!("LSP `{op_name}` requires `uri` or `file`"))
-            })
+        self.uri.as_deref().or(self.file.as_deref()).ok_or_else(|| {
+            LspError::InvalidArgument(format!("LSP `{op_name}` requires `uri` or `file`"))
+        })
     }
 
     fn position(&self, op_name: &str) -> Result<Position, LspError> {
@@ -276,8 +274,10 @@ impl LspTool {
         }
 
         if self.config.require_invocation_grants || !invocation.granted_capabilities.is_empty() {
-            let inv_caps =
-                capability_set_from_specs(&invocation.granted_capabilities, self.config.workspace_scope);
+            let inv_caps = capability_set_from_specs(
+                &invocation.granted_capabilities,
+                self.config.workspace_scope,
+            );
             if !inv_caps.flags.process_spawn {
                 return Err(LspError::CapabilityDenied {
                     op: "lsp".to_owned(),
@@ -390,11 +390,10 @@ impl LspTool {
                         )?)
                     }
                 };
-                let mut policy =
-                    ConfinementPolicy::new(program, principal.auth_domain.as_str())
-                        .with_allow_network(false)
-                        .with_allow_subprocess(false)
-                        .with_allowed_env(client_cfg.allowed_env.clone());
+                let mut policy = ConfinementPolicy::new(program, principal.auth_domain.as_str())
+                    .with_allow_network(false)
+                    .with_allow_subprocess(false)
+                    .with_allowed_env(client_cfg.allowed_env.clone());
                 if self.config.workspace_dir.is_dir() {
                     policy = policy
                         .with_read_only_path(&self.config.workspace_dir)
@@ -585,7 +584,11 @@ impl Tool for LspTool {
         }
 
         ctx.progress
-            .emit(format!("executing LSP operation `{:?}`", input.op), None, None)
+            .emit(
+                format!("executing LSP operation `{:?}`", input.op),
+                None,
+                None,
+            )
             .await?;
 
         match input.op {
@@ -818,7 +821,10 @@ impl Tool for LspTool {
                 let proposals = client.code_action(&target, range, input.only).await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
-                        text: format!("Found {} validated code action proposal(s).", proposals.len()),
+                        text: format!(
+                            "Found {} validated code action proposal(s).",
+                            proposals.len()
+                        ),
                     }],
                     details_json: json!({
                         "op": "code_action",

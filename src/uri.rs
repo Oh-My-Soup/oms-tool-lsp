@@ -12,8 +12,9 @@
 //! - `WorkspaceEditProposal` targets additionally forbid `.git` repository metadata components
 //!   so a malicious LSP server cannot propose edits to `.git/config` or `.git/hooks/*`.
 
-use crate::error::LspError;
 use std::path::{Component, Path, PathBuf};
+
+use crate::error::LspError;
 
 /// Normalized workspace root anchor used for fail-closed URI/path containment checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,22 +105,11 @@ impl WorkspaceRoot {
         let canon_root = self.effective_canonical_root();
 
         // Check lexical containment first (`Path::starts_with` compares whole path components).
-        let (effective_root, effective_path) =
-            if candidate_path.starts_with(&self.lexical_root) {
-                (&self.lexical_root, candidate_path)
-            } else if let Some(ref cr) = canon_root {
-                if candidate_path.starts_with(cr) {
-                    (cr, candidate_path)
-                } else {
-                    return Err(LspError::OutsideWorkspace {
-                        target: raw_uri_or_path.to_owned(),
-                        reason: format!(
-                            "resolved path `{}` is outside workspace root `{}`",
-                            candidate_path.display(),
-                            self.lexical_root.display()
-                        ),
-                    });
-                }
+        let (effective_root, effective_path) = if candidate_path.starts_with(&self.lexical_root) {
+            (&self.lexical_root, candidate_path)
+        } else if let Some(ref cr) = canon_root {
+            if candidate_path.starts_with(cr) {
+                (cr, candidate_path)
             } else {
                 return Err(LspError::OutsideWorkspace {
                     target: raw_uri_or_path.to_owned(),
@@ -129,24 +119,29 @@ impl WorkspaceRoot {
                         self.lexical_root.display()
                     ),
                 });
-            };
+            }
+        } else {
+            return Err(LspError::OutsideWorkspace {
+                target: raw_uri_or_path.to_owned(),
+                reason: format!(
+                    "resolved path `{}` is outside workspace root `{}`",
+                    candidate_path.display(),
+                    self.lexical_root.display()
+                ),
+            });
+        };
 
         // If workspace exists on disk, verify no existing or dangling symlink escapes canonical root.
         if let Some(ref cr) = canon_root {
-            verify_no_symlink_escape(
-                &effective_path,
-                effective_root,
-                cr,
-                raw_uri_or_path,
-            )?;
+            verify_no_symlink_escape(&effective_path, effective_root, cr, raw_uri_or_path)?;
         }
 
-        let rel_path = effective_path
-            .strip_prefix(effective_root)
-            .map_err(|_| LspError::OutsideWorkspace {
+        let rel_path = effective_path.strip_prefix(effective_root).map_err(|_| {
+            LspError::OutsideWorkspace {
                 target: raw_uri_or_path.to_owned(),
                 reason: "path is not beneath workspace root".to_owned(),
-            })?;
+            }
+        })?;
 
         let relative_slash = components_to_slash_string(rel_path);
         // Normalize output path onto `lexical_root` so URIs have a single canonical spelling.
@@ -187,17 +182,19 @@ impl WorkspaceRoot {
         check_no_git_segment(&contained.relative_path, raw_uri)?;
 
         if let Some(canon_root) = self.effective_canonical_root() {
-            let canon_full = resolve_canonical_with_tail(&contained.abs_path, &canon_root, raw_uri)?;
-            let canon_rel = canon_full.strip_prefix(&canon_root).map_err(|_| {
-                LspError::OutsideWorkspace {
-                    target: raw_uri.to_owned(),
-                    reason: format!(
-                        "canonicalized target `{}` is outside canonical workspace root `{}`",
-                        canon_full.display(),
-                        canon_root.display()
-                    ),
-                }
-            })?;
+            let canon_full =
+                resolve_canonical_with_tail(&contained.abs_path, &canon_root, raw_uri)?;
+            let canon_rel =
+                canon_full
+                    .strip_prefix(&canon_root)
+                    .map_err(|_| LspError::OutsideWorkspace {
+                        target: raw_uri.to_owned(),
+                        reason: format!(
+                            "canonicalized target `{}` is outside canonical workspace root `{}`",
+                            canon_full.display(),
+                            canon_root.display()
+                        ),
+                    })?;
             let canon_rel_slash = components_to_slash_string(canon_rel);
             if canon_rel_slash.is_empty() {
                 return Err(LspError::InvalidWorkspaceEdit(

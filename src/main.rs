@@ -6,12 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
-use oms_tool_lsp::{serve_tool_stdio, LspExecutionMode, LspToolConfig};
-use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::Duration;
+use oms_tool_lsp::{LspExecutionMode, LspToolConfig, serve_tool_stdio};
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,

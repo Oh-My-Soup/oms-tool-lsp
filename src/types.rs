@@ -1,10 +1,11 @@
 //! LSP 3.17 protocol DTOs, `DiagnosticsLedger` (faithful to upstream `diagnostics-ledger.ts`),
 //! and validated immutable `WorkspaceEditProposal` (faithful to upstream `edits.ts` & RFC-0001 §4.3).
 
-use crate::error::LspError;
-use crate::uri::WorkspaceRoot;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{error::LspError, uri::WorkspaceRoot};
 
 /// 0-based UTF-16/UTF-8 line & character offset in a text document (LSP 3.17 `Position`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -102,20 +103,14 @@ pub struct Diagnostic {
 impl Diagnostic {
     /// Identity key excluding transient line/column shift (matching upstream `diagnosticIdentity`).
     pub fn identity_key(&self) -> String {
-        let sev = self
-            .severity
-            .unwrap_or(DiagnosticSeverity::Error)
-            .as_str();
+        let sev = self.severity.unwrap_or(DiagnosticSeverity::Error).as_str();
         let src = self.source.as_deref().unwrap_or("");
         format!("{sev}:{src}:{}", self.message.trim())
     }
 
     /// Human-readable single-line diagnostic summary (`path:line:col [severity] message`).
     pub fn format_line(&self, display_path: &str) -> String {
-        let sev = self
-            .severity
-            .unwrap_or(DiagnosticSeverity::Error)
-            .as_str();
+        let sev = self.severity.unwrap_or(DiagnosticSeverity::Error).as_str();
         format!(
             "{}:{}:{} [{}] {}",
             display_path,
@@ -344,10 +339,7 @@ impl WorkspaceEditProposal {
     /// Validate and construct an immutable [`WorkspaceEditProposal`] from an untrusted server
     /// [`RawWorkspaceEdit`], failing closed if ANY URI escapes `workspace_root`, touches `.git`,
     /// uses snippet edits, or contains overlapping edit ranges.
-    pub fn from_raw(
-        workspace: &WorkspaceRoot,
-        raw: &RawWorkspaceEdit,
-    ) -> Result<Self, LspError> {
+    pub fn from_raw(workspace: &WorkspaceRoot, raw: &RawWorkspaceEdit) -> Result<Self, LspError> {
         let mut operations = Vec::new();
         let mut touched_set = BTreeSet::new();
         let mut total_text_edits = 0usize;
@@ -387,18 +379,18 @@ impl WorkspaceEditProposal {
                                 .get("oldUri")
                                 .and_then(serde_json::Value::as_str)
                                 .ok_or_else(|| {
-                                    LspError::InvalidWorkspaceEdit(
-                                        "RenameFile missing `oldUri`".to_owned(),
-                                    )
-                                })?;
+                                LspError::InvalidWorkspaceEdit(
+                                    "RenameFile missing `oldUri`".to_owned(),
+                                )
+                            })?;
                             let raw_new = entry
                                 .get("newUri")
                                 .and_then(serde_json::Value::as_str)
                                 .ok_or_else(|| {
-                                    LspError::InvalidWorkspaceEdit(
-                                        "RenameFile missing `newUri`".to_owned(),
-                                    )
-                                })?;
+                                LspError::InvalidWorkspaceEdit(
+                                    "RenameFile missing `newUri`".to_owned(),
+                                )
+                            })?;
                             let old_c = workspace.validate_edit_target_uri(raw_old)?;
                             let new_c = workspace.validate_edit_target_uri(raw_new)?;
                             let overwrite = entry
@@ -562,9 +554,7 @@ pub fn sort_and_validate_text_edits(edits: Vec<TextEdit>) -> Result<Vec<TextEdit
     let mut unique: Vec<TextEdit> = Vec::with_capacity(indexed.len());
     for (_, edit) in indexed {
         if let Some(prev) = unique.last() {
-            if !edit.range.is_empty()
-                && prev.range == edit.range
-                && prev.new_text == edit.new_text
+            if !edit.range.is_empty() && prev.range == edit.range && prev.new_text == edit.new_text
             {
                 continue;
             }

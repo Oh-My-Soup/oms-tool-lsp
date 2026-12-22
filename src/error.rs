@@ -56,7 +56,9 @@ pub enum LspError {
     InvalidWorkspaceEdit(String),
 
     /// `Content-Length` frame body exceeded configured `max_frame_bytes` (checked pre-allocation).
-    #[error("LSP frame Content-Length ({content_length} bytes) exceeds max_frame_bytes ({max_frame_bytes} bytes)")]
+    #[error(
+        "LSP frame Content-Length ({content_length} bytes) exceeds max_frame_bytes ({max_frame_bytes} bytes)"
+    )]
     FrameTooLarge {
         content_length: u64,
         max_frame_bytes: usize,

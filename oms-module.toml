@@ -31,6 +31,4 @@ allow_subdirectories = true
 [[interfaces.capabilities]]
 cap = "delegate"
 max_depth = 1
-delegatable = [
-    { cap = "fs_read", root_handle = "workspace-root" }
-]
+delegatable = [{ cap = "fs_read", root_handle = "workspace-root" }]
