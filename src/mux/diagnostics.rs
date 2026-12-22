@@ -11,7 +11,7 @@ use crate::{
 };
 
 impl LspMuxClient {
-    /// Wait until [`DiagnosticsLedger`] has recorded diagnostics for `uri_or_path`
+    /// Wait until [`DiagnosticsLedger`](crate::DiagnosticsLedger) has recorded diagnostics for `uri_or_path`
     /// (with optional `min_version`), bounded by `timeout`.
     pub async fn wait_for_diagnostics(
         &self,

@@ -6,7 +6,7 @@ use oms_kernel::{AuthorityLayers, CapabilitySet, ResourceScope};
 
 use crate::{framing::DEFAULT_MAX_FRAME_BYTES, mux::DEFAULT_LSP_REQUEST_TIMEOUT};
 
-/// Execution backend mode for language server subprocesses spawned by [`LspTool`].
+/// Execution backend mode for language server subprocesses spawned by [`LspTool`](super::LspTool).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LspExecutionMode {
     /// Unconfined process in its own process tree, with a clean environment. The server has the
@@ -42,7 +42,7 @@ impl LanguageServer {
     }
 }
 
-/// Configuration for [`LspTool`].
+/// Configuration for [`LspTool`](super::LspTool).
 #[derive(Debug, Clone)]
 pub struct LspToolConfig {
     /// Authorized workspace root directory.

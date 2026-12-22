@@ -3,10 +3,10 @@
 //! Features:
 //! - Bounded `Content-Length` framing checked BEFORE allocation (`DEFAULT_MAX_FRAME_BYTES` = 16 MiB).
 //! - Concurrent request/response ID correlation with bounded per-request timeouts.
-//! - Asynchronous server notification ingestion (`textDocument/publishDiagnostics` -> [`DiagnosticsLedger`]).
+//! - Asynchronous server notification ingestion (`textDocument/publishDiagnostics` -> [`DiagnosticsLedger`](crate::DiagnosticsLedger)).
 //! - Writethrough open-document version & content tracking (`did_open` -> `did_change`).
 //! - Fail-closed workspace URI containment BEFORE dispatching any request/notification to the server.
-//! - Immutable [`WorkspaceEditProposal`] construction on `rename` & `code_action` rejecting any
+//! - Immutable [`WorkspaceEditProposal`](crate::WorkspaceEditProposal) construction on `rename` & `code_action` rejecting any
 //!   outside-workspace URI (`file:///etc/passwd`, `~/.bashrc`, `../escape.rs`) or protected `.git/` target.
 
 mod connection;
@@ -126,7 +126,7 @@ enum Handshake {
 }
 
 /// Full-duplex LSP 3.17 `Content-Length` JSON-RPC 2.0 multiplexer with writethrough
-/// document tracking, live [`DiagnosticsLedger`], and process tree supervision.
+/// document tracking, live [`DiagnosticsLedger`](crate::DiagnosticsLedger), and process tree supervision.
 pub struct LspMuxClient {
     workspace: WorkspaceRoot,
     principal: Option<Arc<LspServerPrincipal>>,
