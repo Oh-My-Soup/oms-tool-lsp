@@ -21,7 +21,7 @@ use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, task::JoinSet};
 
 use crate::{
     authority::{
@@ -41,10 +41,10 @@ pub const LSP_TOOL_ID: &str = "lsp";
 /// Execution backend mode for language server subprocesses spawned by [`LspTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LspExecutionMode {
-    /// Unconfined process in its own process group, with a clean environment. The server has the
+    /// Unconfined process in its own process tree, with a clean environment. The server has the
     /// full access of the user, so this must be an explicit choice.
     CleanEnvProcess,
-    /// Linux Landlock + seccomp-BPF confinement with read access to the workspace, and without
+    /// The sandbox of the system with read access to the workspace, and without
     /// network, file writes or subprocesses. If the system cannot confine the server, it is not
     /// started.
     #[default]
@@ -314,6 +314,38 @@ fn configured_servers(config: &LspToolConfig) -> Vec<LanguageServer> {
     servers
 }
 
+/// Shut all clients down at the same time, because each may need a moment to end.
+///
+/// # Errors
+///
+/// Returns the first error after all clients were tried.
+async fn shutdown_clients(
+    clients: impl IntoIterator<Item = Arc<LspMuxClient>>,
+) -> Result<(), LspError> {
+    let mut shutdowns = JoinSet::new();
+    for client in clients {
+        shutdowns.spawn(async move { client.shutdown().await });
+    }
+    let mut result = Ok(());
+    while let Some(ended) = shutdowns.join_next().await {
+        let ended = ended.unwrap_or_else(|error| Err(LspError::Io(error.to_string())));
+        result = result.and(ended);
+    }
+    result
+}
+
+/// Refuse a sandboxed server on Windows before the user is asked to start it. The sandbox there
+/// cannot give a program access to the workspace.
+fn check_execution_mode(server: &LanguageServer) -> Result<(), LspError> {
+    if cfg!(windows) && server.execution_mode == LspExecutionMode::OsConfined {
+        return Err(LspError::CapabilityDenied {
+            op: "spawn_lsp_server".to_owned(),
+            reason: "Windows cannot run a language server in a sandbox. Only the user can start this one without it, with `confined = false` for the server in the user config.toml, or with `--unconfined` for the standalone program".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Slot 3 LSP 3.17 multiplexer tool (`oms_sdk::Tool`).
 pub struct LspTool {
     config: LspToolConfig,
@@ -408,13 +440,11 @@ impl LspTool {
     /// Shut down and terminate all active per-session language server subprocesses.
     pub async fn shutdown_all(&self) {
         let drained = std::mem::take(&mut self.sessions.lock().await.clients);
-        for client in drained.into_values() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort shutdown of every session; one failure must not stop the rest"
-            )]
-            let _ = client.shutdown().await;
-        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort shutdown of every session"
+        )]
+        let _ = shutdown_clients(drained.into_values()).await;
     }
 
     /// Revoke the authority of `session_id`: kill its language server, confined or not, and refuse
@@ -567,8 +597,18 @@ impl LspTool {
         let mut guard = self.sessions.lock().await;
         guard.check_active(invocation.session_id)?;
         if let Some(existing) = guard.clients.get(&client_key) {
-            self.authorize_query(invocation)?;
-            return Ok(Arc::clone(existing));
+            if existing.is_usable() {
+                self.authorize_query(invocation)?;
+                return Ok(Arc::clone(existing));
+            }
+            let ended = guard.clients.remove(&client_key);
+            shutdown_clients(ended).await?;
+            // The capabilities of this call may be from before the end, without a process start.
+            if let Err(error) = self.authorize_invocation(invocation) {
+                return Err(LspError::TransportClosed(format!(
+                    "the language server has ended. Repeat the call to ask for a new one ({error})"
+                )));
+            }
         }
         let principal_opt = self.authorize_invocation(invocation)?;
 
@@ -577,6 +617,7 @@ impl LspTool {
                 "no LSP server binary configured on LspToolConfig (`--server-bin`)".to_owned(),
             )
         })?;
+        check_execution_mode(server)?;
 
         let mut client_cfg = LspClientConfig::for_workspace(&self.config.workspace_dir);
         client_cfg.request_timeout = self.config.request_timeout;
@@ -629,14 +670,14 @@ impl LspTool {
         Ok(arc)
     }
 
-    /// Whether the server runs, so that a call only reads through it. If another call holds the
-    /// sessions, it counts as not running.
+    /// Whether the server runs, so that a call only reads through it. A server that has ended needs
+    /// a new start, and one counts as not running while another call holds the sessions.
     fn is_running(&self, server_index: usize) -> bool {
         self.sessions.try_lock().is_ok_and(|sessions| {
             sessions
                 .clients
-                .keys()
-                .any(|(_, index)| *index == server_index)
+                .iter()
+                .any(|((_, index), client)| *index == server_index && client.is_usable())
         })
     }
 
@@ -836,6 +877,9 @@ impl Tool for LspTool {
         if self.is_running(server_index) {
             return Ok(vec![read]);
         }
+        self.servers
+            .get(server_index)
+            .map_or(Ok(()), check_execution_mode)?;
         let is_unconfined = self
             .servers
             .get(server_index)
@@ -877,9 +921,7 @@ impl Tool for LspTool {
                     .map(|(_, client)| client)
                     .collect()
             };
-            for client in existing {
-                client.shutdown().await?;
-            }
+            shutdown_clients(existing).await?;
             return Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
                     text: "LSP server shut down cleanly.".to_owned(),

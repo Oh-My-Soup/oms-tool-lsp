@@ -1,11 +1,11 @@
 //! Transitive capability attenuation (`oms_kernel::delegate_capabilities`), capability
-//! admission (`oms_kernel::admit_capability`), and process-group revocation supervision
+//! admission (`oms_kernel::admit_capability`), and process tree revocation supervision
 //! (`oms_confinement::ConfinedChild::kill_tree`) for language server subprocesses
 //! (RFC-0001 v5 §4.3, R6, R15).
 
 use std::process::ExitStatus;
 
-use oms_confinement::{ChildSlot, ConfinementPolicy, GroupSlot, RevocableChildren, Revoked};
+use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked, TreeSlot};
 use oms_contracts::{AuthorizationDomain, CapabilitySpec, SessionId};
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
@@ -132,7 +132,7 @@ pub fn capability_set_from_specs(
 /// Authority principal representing one language server subprocess bound to a parent session.
 ///
 /// Enforces RFC-0001 §4.3 transitive capability attenuation (`granted_caps ⊆ parent_caps`)
-/// via [`oms_kernel::delegate_capabilities`] and immediate termination of the whole process group
+/// via [`oms_kernel::delegate_capabilities`] and immediate termination of the whole process tree
 /// upon shutdown or parent revocation, whether the server runs confined or not.
 #[derive(Debug)]
 pub struct LspServerPrincipal {
@@ -289,10 +289,10 @@ impl LspServerPrincipal {
             .map_err(|Revoked| self.revoked_error())
     }
 
-    /// Attach an unconfined child so [`Self::revoke_parent`] immediately kills its process group.
-    pub async fn attach_unconfined_child(&self, group_slot: GroupSlot) -> Result<(), LspError> {
+    /// Attach an unconfined child so [`Self::revoke_parent`] immediately kills its process tree.
+    pub async fn attach_unconfined_child(&self, tree_slot: TreeSlot) -> Result<(), LspError> {
         self.children
-            .attach_group(group_slot)
+            .attach_tree(tree_slot)
             .await
             .map_err(|Revoked| self.revoked_error())
     }

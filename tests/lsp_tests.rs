@@ -5,14 +5,15 @@
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use oms_confinement::{ConfinementPolicy, spawn_confined};
+use oms_confinement::{
+    ConfinementPolicy, probe_confinement_support, process_is_running, spawn_confined,
+};
 use oms_contracts::{
     AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode,
@@ -28,7 +29,7 @@ use oms_tool_lsp::{
     DEFAULT_MAX_FRAME_BYTES, DocumentSymbolsResult, LSP_TOOL_ID, LanguageServer, LspClientConfig,
     LspError, LspExecutionMode, LspMuxClient, LspServerPrincipal, LspTool, LspToolConfig,
     MODULE_ID, Position, ProposedFileOperation, Range, admit_lsp_capabilities,
-    module_manifest_toml,
+    module_manifest_toml, path_to_file_uri,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -80,14 +81,50 @@ fn full_parent_lsp_caps(scope: ResourceScope) -> CapabilitySet {
 }
 
 async fn wait_until_pid_gone(pid: u32) -> bool {
-    let proc_path = format!("/proc/{pid}/status");
     for _ in 0..80 {
-        if !Path::new(&proc_path).exists() {
+        if !process_is_running(pid) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    !Path::new(&proc_path).exists()
+    !process_is_running(pid)
+}
+
+/// The sandbox of Windows cannot give a server access to the workspace.
+const SERVER_MODE: LspExecutionMode = if cfg!(windows) {
+    LspExecutionMode::CleanEnvProcess
+} else {
+    LspExecutionMode::OsConfined
+};
+
+/// Starts the mock server for `workspace` in [`SERVER_MODE`].
+async fn spawn_mock_server(workspace: &Path, principal: &Arc<LspServerPrincipal>) -> LspMuxClient {
+    let config = LspClientConfig::for_workspace(workspace);
+    let no_args = std::iter::empty::<&str>();
+    match SERVER_MODE {
+        LspExecutionMode::CleanEnvProcess => {
+            LspMuxClient::spawn_clean_env(
+                workspace,
+                mock_lsp_server_bin(),
+                no_args,
+                Some(Arc::clone(principal)),
+                config,
+            )
+            .await
+        }
+        LspExecutionMode::OsConfined => {
+            let policy =
+                ConfinementPolicy::new(mock_lsp_server_bin(), principal.auth_domain.as_str())
+                    .with_read_only_path(workspace)
+                    .with_working_dir(workspace)
+                    .with_allowed_env(config.allowed_env.clone())
+                    .with_allow_network(false)
+                    .with_allow_subprocess(false);
+            LspMuxClient::spawn_confined(workspace, Arc::clone(principal), policy, no_args, config)
+                .await
+        }
+    }
+    .expect("spawn mock LSP server")
 }
 
 // ============================================================================
@@ -121,23 +158,7 @@ async fn test_1_live_stdio_lsp_mux_roundtrip_all_operations() {
     assert!(principal.granted_caps.flags.fs_read);
     assert!(principal.granted_caps.flags.process_spawn);
 
-    let cfg = LspClientConfig::for_workspace(tmp.path());
-    let policy = ConfinementPolicy::new(mock_lsp_server_bin(), auth_domain.as_str())
-        .with_read_only_path(tmp.path())
-        .with_working_dir(tmp.path())
-        .with_allowed_env(cfg.allowed_env.clone())
-        .with_allow_network(false)
-        .with_allow_subprocess(false);
-
-    let client = LspMuxClient::spawn_confined(
-        tmp.path(),
-        Arc::clone(&principal),
-        policy,
-        std::iter::empty::<&str>(),
-        cfg,
-    )
-    .await
-    .expect("spawn confined mock LSP server");
+    let client = spawn_mock_server(tmp.path(), &principal).await;
 
     // 1. initialize
     let init = client.initialize().await.expect("initialize");
@@ -491,13 +512,9 @@ async fn test_3_malicious_lsp_server_workspace_edit_escapes_rejected_fail_closed
 #[tokio::test]
 async fn test_4_outside_workspace_did_open_and_traversal_rejected_before_reaching_server() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let outside_dir = tempfile::tempdir().expect("outside tempdir");
-    let secret_file = outside_dir.join_path_or_fallback("secret.txt");
-    std::fs::write(&secret_file, "top-secret").expect("write outside secret");
-
-    // Create a symlink INSIDE the workspace pointing OUTSIDE the workspace!
-    let escape_link = tmp.path().join("escape_link.rs");
-    symlink(&secret_file, &escape_link).expect("create symlink");
+    #[cfg(unix)] // Making a link needs a privilege on Windows.
+    std::os::unix::fs::symlink(std::env::temp_dir(), tmp.path().join("escape_link"))
+        .expect("create a link that leaves the workspace");
 
     let client = LspMuxClient::spawn_clean_env(
         tmp.path(),
@@ -517,7 +534,10 @@ async fn test_4_outside_workspace_did_open_and_traversal_rejected_before_reachin
         "src/../../outside.rs",
         "~/.bashrc",
         "http://example.com/evil.rs",
-        "escape_link.rs",
+        #[cfg(unix)]
+        "escape_link/a.rs",
+        #[cfg(windows)]
+        "C:/Windows/win.ini",
     ];
 
     for bad in bad_targets {
@@ -538,16 +558,6 @@ async fn test_4_outside_workspace_did_open_and_traversal_rejected_before_reachin
     assert_eq!(all_diags, [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]);
 
     client.shutdown().await.expect("shutdown");
-}
-
-trait TempDirJoinExt {
-    fn join_path_or_fallback(&self, rel: &str) -> PathBuf;
-}
-
-impl TempDirJoinExt for tempfile::TempDir {
-    fn join_path_or_fallback(&self, rel: &str) -> PathBuf {
-        self.path().join(rel)
-    }
 }
 
 // ============================================================================
@@ -622,7 +632,8 @@ async fn test_5_transitive_oms_kernel_capability_attenuation_and_revocation_kill
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = LspTool::new(
         LspToolConfig::new(tmp.path())
-            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
     );
     let only_read_grant = vec![CapabilitySpec::FsRead {
         root_handle: ResourceHandleId::new("workspace-root").unwrap(),
@@ -653,25 +664,11 @@ async fn test_5_transitive_oms_kernel_capability_attenuation_and_revocation_kill
         )
         .expect("valid attenuation"),
     );
-    let cfg = LspClientConfig::for_workspace(tmp.path());
-    let policy = ConfinementPolicy::new(mock_lsp_server_bin(), auth_domain.as_str())
-        .with_read_only_path(tmp.path())
-        .with_working_dir(tmp.path())
-        .with_allowed_env(cfg.allowed_env.clone());
-
-    let client = LspMuxClient::spawn_confined(
-        tmp.path(),
-        Arc::clone(&principal),
-        policy,
-        std::iter::empty::<&str>(),
-        cfg,
-    )
-    .await
-    .expect("spawn confined LSP");
+    let client = spawn_mock_server(tmp.path(), &principal).await;
     client.initialize().await.expect("initialize");
 
     let pid = client.pid().expect("child pid");
-    assert!(Path::new(&format!("/proc/{pid}/status")).exists());
+    assert!(process_is_running(pid));
 
     let statuses = principal.revoke_parent().await.expect("revoke_parent");
     assert_eq!(statuses.len(), 1);
@@ -757,6 +754,10 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
         ModuleManifest::from_toml_str(&roundtrip).expect("reparse manifest")
     );
 
+    if cfg!(windows) && std::env::var_os("CI").is_none() && probe_confinement_support().is_err() {
+        return; // Wine has no sandbox. The machines that run CI must have one.
+    }
+
     // Spawn `oms-tool-lsp` binary under strict zero-FS OS confinement (exact `oms-store` Step 7 smoke test!)
     let policy = ConfinementPolicy::new(lsp_rpc_server_bin(), "oms-store-smoke:oms/tool-lsp")
         .with_allow_network(false)
@@ -776,8 +777,9 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
         &limits,
     );
 
-    let client = RpcToolClient::from_child(
-        child.inner_mut(),
+    let client = RpcToolClient::connect(
+        child.take_stdout().expect("piped stdout"),
+        child.take_stdin().expect("piped stdin"),
         ConnectionEpoch::initial(),
         host_info,
         Arc::new(DenyAllHostCapProxy::new("unused in lsp test")),
@@ -815,7 +817,10 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
         .arg(tmp.path())
         .arg("--server-bin")
         .arg(mock_lsp_server_bin())
-        .arg("--confined")
+        .arg(match SERVER_MODE {
+            LspExecutionMode::OsConfined => "--confined",
+            LspExecutionMode::CleanEnvProcess => "--unconfined",
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -957,11 +962,12 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
 // Security Regression Tests (C3, H10, M2)
 // ============================================================================
 
+#[cfg(unix)] // Making a link needs a privilege on Windows.
 #[test]
 fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
     use std::os::unix::fs::symlink;
 
-    use oms_tool_lsp::{WorkspaceRoot, path_to_file_uri};
+    use oms_tool_lsp::WorkspaceRoot;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws_path = tmp.path().join("workspace");
@@ -1034,13 +1040,15 @@ fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
 
 #[tokio::test]
 async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
-    use oms_tool_lsp::{WorkspaceRoot, path_to_file_uri};
+    use oms_tool_lsp::WorkspaceRoot;
+
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // 1. LspTool invocation with ProcessSpawn + FsRead WITHOUT CapabilitySpec::Delegate MUST fail closed!
     let tool = LspTool::new(
         LspToolConfig::new(tmp.path())
-            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
     );
     let root_handle = ResourceHandleId::new("workspace-root").unwrap();
     let lsp_handle = ResourceHandleId::new("lsp-server").unwrap();
@@ -1170,6 +1178,7 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
     client.shutdown().await.expect("shutdown");
 }
 
+#[cfg(unix)] // Windows refuses a sandboxed server, see the test below.
 /// Run `initialize` on a server that writes a file and exits. Returns whether the file exists.
 async fn server_can_write_file(mode: Option<LspExecutionMode>) -> bool {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1191,10 +1200,26 @@ async fn server_can_write_file(mode: Option<LspExecutionMode>) -> bool {
     marker.exists()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn servers_are_confined_unless_the_caller_chooses_otherwise() {
     assert!(!server_can_write_file(None).await);
     assert!(server_can_write_file(Some(LspExecutionMode::CleanEnvProcess)).await);
+}
+
+#[cfg(windows)] // The sandbox of the other systems can read the workspace.
+#[test]
+fn a_sandboxed_server_is_refused_before_the_user_is_asked() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+    );
+    let error = tool
+        .invocation_capabilities(&serde_json::json!({ "op": "initialize" }))
+        .expect_err("the call must be refused")
+        .to_string();
+    assert!(error.contains("confined = false"), "{error}");
 }
 
 /// Run a call the way the runtime does: with exactly the capabilities it asks for.
@@ -1231,13 +1256,15 @@ async fn a_call_asks_for_its_file_and_for_a_process_only_until_the_server_runs()
     std::fs::write(tmp.path().join("a.rs"), "pub fn safe_fn() {}\n").expect("write");
     let tool = LspTool::new(
         LspToolConfig::new(tmp.path())
-            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
     );
     let workspace = tmp.path().display();
+    let workspace_uri = path_to_file_uri(tmp.path());
     for args in [
         serde_json::json!({ "op": "hover", "file": "./src//a.rs", "line": 0 }),
         serde_json::json!({ "op": "hover", "file": format!("{workspace}/src/a.rs"), "line": 0 }),
-        serde_json::json!({ "op": "hover", "uri": format!("file://{workspace}/%73rc/a.rs"), "line": 0 }),
+        serde_json::json!({ "op": "hover", "uri": format!("{workspace_uri}/%73rc/a.rs"), "line": 0 }),
     ] {
         let capabilities = tool.invocation_capabilities(&args).expect("capabilities");
         assert_eq!(named_subpaths(&capabilities), ["src/a.rs"], "{args}");
@@ -1280,11 +1307,7 @@ async fn each_language_gets_its_own_server() {
     };
     let tool = LspTool::new(
         LspToolConfig::new(tmp.path())
-            .with_language_server(server(
-                &["rust"],
-                mock_lsp_server_bin(),
-                LspExecutionMode::OsConfined,
-            ))
+            .with_language_server(server(&["rust"], mock_lsp_server_bin(), SERVER_MODE))
             .with_language_server(server(
                 &["ex"],
                 PathBuf::from("/nonexistent/other-server"),
@@ -1334,6 +1357,7 @@ async fn each_language_gets_its_own_server() {
 #[tokio::test]
 async fn revoking_a_session_kills_its_server_in_both_modes() {
     for mode in [
+        #[cfg(unix)] // Windows refuses a sandboxed server.
         LspExecutionMode::OsConfined,
         LspExecutionMode::CleanEnvProcess,
     ] {
@@ -1393,4 +1417,116 @@ fn executable_paths_need_the_read_capability() {
         .validate_confinement_policy(&policy)
         .expect_err("executable paths can be read, so they need fs_read");
     assert!(matches!(&err, LspError::InvalidPolicy { reason, .. } if reason.contains("fs_read")));
+}
+
+#[tokio::test]
+async fn a_server_that_ended_is_replaced_after_a_new_approval() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
+    );
+    let open = |text: &str| serde_json::json!({ "op": "did_open", "file": "a.rs", "text": text });
+    call_with_own_capabilities(&tool, open("fn a() {}"))
+        .await
+        .expect("open");
+    let while_running = tool
+        .invocation_capabilities(&open(""))
+        .expect("capabilities");
+    assert!(!starts_a_process(&while_running));
+
+    call_with_own_capabilities(&tool, open("CRASH_SERVER"))
+        .await
+        .expect("the notification is sent before the server ends");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let to_restart = loop {
+        let capabilities = tool
+            .invocation_capabilities(&open(""))
+            .expect("capabilities");
+        if starts_a_process(&capabilities) {
+            break capabilities;
+        }
+        assert!(Instant::now() < deadline, "the end was not noticed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let refused = tool
+        .execute(make_invocation(2, open(""), while_running), make_ctx(2))
+        .await
+        .expect_err("this approval was for a running server");
+    assert!(refused.to_string().contains("Repeat the call"), "{refused}");
+    tool.execute(make_invocation(3, open(""), to_restart), make_ctx(3))
+        .await
+        .expect("a new server");
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn ending_servers_does_not_wait_for_answers_that_cannot_come() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), ["--ignore-shutdown"])
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess),
+    );
+    let start_server = async |session: SessionId| {
+        let args = serde_json::json!({ "op": "initialize" });
+        let mut invocation = make_invocation(1, args, Vec::new());
+        invocation.session_id = session;
+        tool.execute(invocation, make_ctx(1))
+            .await
+            .expect("initialize");
+    };
+
+    // Each server would cost a second, one after the other.
+    for session in 1..=4 {
+        start_server(SessionId::new(session)).await;
+    }
+    let start = Instant::now();
+    tool.shutdown_all().await;
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    // A revoked server cannot answer at all.
+    let revoked = SessionId::new(5);
+    start_server(revoked).await;
+    let start = Instant::now();
+    tool.revoke_session(revoked).await.expect("revoke");
+    tool.shutdown_all().await;
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_calls_keep_the_running_server() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = Arc::new(LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess),
+    ));
+    let open = serde_json::json!({ "op": "did_open", "file": "a.rs", "text": "fn a() {}" });
+    call_with_own_capabilities(&tool, open).await.expect("open");
+
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let tool = Arc::clone(&tool);
+        calls.spawn(async move {
+            for _ in 0..50 {
+                let args = serde_json::json!({ "op": "hover", "file": "a.rs", "line": 0 });
+                let hover = tool
+                    .execute(make_invocation(1, args, Vec::new()), make_ctx(1))
+                    .await
+                    .expect("hover");
+                // A new server would not know the open document.
+                assert!(matches!(
+                    &hover.content_blocks[0],
+                    ContentBlock::Text { text } if text.contains("doc v1")
+                ));
+            }
+        });
+    }
+    while let Some(ended) = calls.join_next().await {
+        ended.expect("every call reaches the same server");
+    }
+    tool.shutdown_all().await;
 }

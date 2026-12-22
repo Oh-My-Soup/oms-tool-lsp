@@ -6,7 +6,7 @@
 //! - `#![forbid(unsafe_code)]`
 //! - Pre-allocation `Content-Length` cap (`DEFAULT_MAX_FRAME_BYTES` = 16 MiB) preventing OOM.
 //! - Transitive capability attenuation via [`oms_kernel::delegate_capabilities`] (`LspServerPrincipal`)
-//!   with sanitized child environment and termination of the whole process group on shutdown and on
+//!   with sanitized child environment and termination of the whole process tree on shutdown and on
 //!   revocation ([`LspTool::revoke_session`]).
 //! - Servers run in the OS sandbox unless [`LspExecutionMode::CleanEnvProcess`] is chosen. If the
 //!   system cannot confine a server, it is not started.

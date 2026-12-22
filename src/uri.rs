@@ -12,12 +12,23 @@
 //! - `WorkspaceEditProposal` targets additionally forbid `.git` repository metadata components
 //!   so a malicious LSP server cannot propose edits to `.git/config` or `.git/hooks/*`.
 
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
 use std::path::{Component, Path, PathBuf};
 
 use oms_platform_fs_safe::{
-    WorkspaceBoundary, WorkspacePathError, check_path_text, normalize_without_parent,
+    WorkspaceBoundary, WorkspacePathError, check_path_text, names::is_git_dir_name,
+    normalize_without_parent,
 };
+use oms_platform_user::canonicalize;
 
+#[cfg(unix)]
+use self::unix as system;
+#[cfg(windows)]
+use self::windows as system;
 use crate::error::LspError;
 
 /// Normalized workspace root anchor used for fail-closed URI/path containment checks.
@@ -85,20 +96,17 @@ impl WorkspaceRoot {
             check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
         let path = match text.strip_prefix("file://") {
             Some(rest) => parse_file_uri_body(text, rest)?,
-            None => normalize_without_parent(Path::new(text))
-                .map_err(|error| path_error(error, raw_uri_or_path))?,
+            None => PathBuf::from(text),
         };
-        if path.is_relative() {
-            return Ok(components_to_slash_string(&path));
-        }
-        let canonical_root = self.boundary.canonical_root();
-        path.strip_prefix(self.as_path())
-            .ok()
-            .or_else(|| path.strip_prefix(canonical_root.as_deref()?).ok())
-            .map(components_to_slash_string)
-            .ok_or_else(|| LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: "use a path relative to the workspace".to_owned(),
+        self.boundary
+            .relative_without_io(&path)
+            .map(|relative| components_to_slash_string(&relative))
+            .map_err(|error| match error {
+                WorkspacePathError::OutsideRoot { .. } => LspError::OutsideWorkspace {
+                    target: raw_uri_or_path.to_owned(),
+                    reason: "use a path relative to the workspace".to_owned(),
+                },
+                other => path_error(other, raw_uri_or_path),
             })
     }
 
@@ -164,7 +172,7 @@ pub struct ContainedUri {
 
 /// Convert an absolute [`Path`] to a canonical percent-encoded `file://` URI.
 pub fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw = system::uri_path(path);
     let mut out = String::with_capacity("file://".len() + raw.len() + 8);
     out.push_str("file://");
     if !raw.starts_with('/') {
@@ -225,7 +233,7 @@ fn parse_file_uri_body(full_uri: &str, after_scheme: &str) -> Result<PathBuf, Ls
         });
     }
 
-    let path = Path::new(&decoded);
+    let path = system::local_path(&decoded);
     if !path.is_absolute() {
         return Err(LspError::OutsideWorkspace {
             target: full_uri.to_owned(),
@@ -233,7 +241,7 @@ fn parse_file_uri_body(full_uri: &str, after_scheme: &str) -> Result<PathBuf, Ls
         });
     }
 
-    normalize_without_parent(path).map_err(|error| path_error(error, full_uri))
+    normalize_without_parent(&path).map_err(|error| path_error(error, full_uri))
 }
 
 fn path_error(error: WorkspacePathError, target: &str) -> LspError {
@@ -257,7 +265,7 @@ fn path_error(error: WorkspacePathError, target: &str) -> LspError {
 
 fn check_no_git_segment(relative_slash: &str, raw_uri: &str) -> Result<(), LspError> {
     for segment in relative_slash.split('/') {
-        if segment.eq_ignore_ascii_case(".git") {
+        if is_git_dir_name(segment) {
             return Err(LspError::ProtectedWorkspacePath {
                 target: raw_uri.to_owned(),
                 reason: "WorkspaceEdit proposals targeting `.git` metadata are forbidden"
@@ -279,7 +287,7 @@ fn resolve_canonical_with_tail(
         match std::fs::symlink_metadata(current) {
             Ok(_) => {
                 let mut canon =
-                    std::fs::canonicalize(current).map_err(|error| LspError::OutsideWorkspace {
+                    canonicalize(current).map_err(|error| LspError::OutsideWorkspace {
                         target: label.to_owned(),
                         reason: format!(
                             "failed canonicalizing `{}` (possible dangling symlink): {error}",

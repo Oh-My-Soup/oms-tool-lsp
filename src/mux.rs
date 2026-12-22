@@ -14,15 +14,15 @@ use std::{
     ffi::OsStr,
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use oms_confinement::{
-    ChildSlot, ConfinementPolicy, GroupSlot, StdioConfig, StdioMode, spawn_clean_env,
-    spawn_confined_with_stdio,
+    CHILD_LOCALE, ChildSlot, ConfinementPolicy, StdioConfig, StdioMode, TreeSlot,
+    default_search_path, spawn_clean_env, spawn_confined_with_stdio,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,13 +49,13 @@ pub const DEFAULT_LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Sanitized environment allowlist passed to spawned language server subprocesses.
 pub fn default_sanitized_lsp_env(workspace_dir: &Path) -> Vec<(String, String)> {
     vec![
-        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+        ("PATH".to_owned(), default_search_path()),
         (
             "HOME".to_owned(),
             workspace_dir.to_string_lossy().into_owned(),
         ),
-        ("LANG".to_owned(), "C.UTF-8".to_owned()),
-        ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
+        ("LANG".to_owned(), CHILD_LOCALE.to_owned()),
+        ("LC_ALL".to_owned(), CHILD_LOCALE.to_owned()),
         ("TERM".to_owned(), "dumb".to_owned()),
     ]
 }
@@ -169,10 +169,10 @@ const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
 };
 
 /// The server process. The principal shares the slot to kill it on revocation. Dropping a child
-/// kills its process group.
+/// kills its process tree.
 enum SupervisedProcess {
     Confined(ChildSlot),
-    CleanEnv(GroupSlot),
+    CleanEnv(TreeSlot),
     ExternalStreams,
 }
 
@@ -183,11 +183,12 @@ struct SharedMuxState {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>,
     ledger: Mutex<DiagnosticsLedger>,
     diagnostics_notify: Notify,
-    latched_fault: Mutex<Option<LatchedTransportFault>>,
+    /// Set once, when the reader ends.
+    latched_fault: OnceLock<LatchedTransportFault>,
 }
 
 /// Full-duplex LSP 3.17 `Content-Length` JSON-RPC 2.0 multiplexer with writethrough
-/// document tracking, live [`DiagnosticsLedger`], and process-group supervision.
+/// document tracking, live [`DiagnosticsLedger`], and process tree supervision.
 pub struct LspMuxClient {
     workspace: WorkspaceRoot,
     principal: Option<Arc<LspServerPrincipal>>,
@@ -249,10 +250,10 @@ impl LspMuxClient {
         ))
     }
 
-    /// Spawn an unconfined language server subprocess in a dedicated process group
+    /// Spawn an unconfined language server subprocess as its own process tree
     /// (`setpgid(0, 0)`) with a cleared, sanitized environment (`env_clear` + explicit allowlist).
     ///
-    /// Revoking `principal` kills the process group. Without a principal only this client can.
+    /// Revoking `principal` kills the process tree. Without a principal only this client can.
     pub async fn spawn_clean_env<I, S>(
         workspace_dir: impl AsRef<Path>,
         program: impl AsRef<Path>,
@@ -291,10 +292,10 @@ impl LspMuxClient {
             LspError::TransportClosed("spawned LSP server missing piped stdout".to_owned())
         })?;
 
-        let group_slot = Arc::new(Mutex::new(Some(child)));
+        let tree_slot = Arc::new(Mutex::new(Some(child)));
         if let Some(authority) = &principal {
             authority
-                .attach_unconfined_child(Arc::clone(&group_slot))
+                .attach_unconfined_child(Arc::clone(&tree_slot))
                 .await?;
         }
 
@@ -305,7 +306,7 @@ impl LspMuxClient {
             Box::new(stdin),
             stdout,
             pid,
-            SupervisedProcess::CleanEnv(group_slot),
+            SupervisedProcess::CleanEnv(tree_slot),
         ))
     }
 
@@ -350,7 +351,7 @@ impl LspMuxClient {
             pending: Mutex::new(HashMap::new()),
             ledger: Mutex::new(DiagnosticsLedger::new()),
             diagnostics_notify: Notify::new(),
-            latched_fault: Mutex::new(None),
+            latched_fault: OnceLock::new(),
         });
 
         let reader_state = Arc::clone(&state);
@@ -412,17 +413,23 @@ impl LspMuxClient {
         Ok(())
     }
 
-    async fn check_latched_fault(&self) -> Result<(), LspError> {
-        if let Some(ref fault) = *self.state.latched_fault.lock().await {
-            return Err(fault.to_error());
+    /// Whether the client can still send requests: it was not shut down or revoked, and the server
+    /// has not closed the connection.
+    pub(crate) fn is_usable(&self) -> bool {
+        self.check_ready_for_io().is_ok() && self.check_latched_fault().is_ok()
+    }
+
+    fn check_latched_fault(&self) -> Result<(), LspError> {
+        match self.state.latched_fault.get() {
+            Some(fault) => Err(fault.to_error()),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Send a JSON-RPC 2.0 notification (`no id`) to the language server.
     pub async fn send_notification(&self, method: &str, params: Value) -> Result<(), LspError> {
         self.check_ready_for_io()?;
-        self.check_latched_fault().await?;
+        self.check_latched_fault()?;
 
         let msg = json!({
             "jsonrpc": "2.0",
@@ -452,16 +459,16 @@ impl LspMuxClient {
     /// subject to `config.request_timeout`.
     pub async fn send_request(&self, method: &str, params: Value) -> Result<Value, LspError> {
         self.check_ready_for_io()?;
-        self.check_latched_fault().await?;
+        self.check_latched_fault()?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.state.pending.lock().await.insert(id, tx);
 
         // Re-check latched fault after inserting into `pending` to avoid any race with reader exit.
-        if let Some(ref fault) = *self.state.latched_fault.lock().await {
+        if let Err(error) = self.check_latched_fault() {
             self.state.pending.lock().await.remove(&id);
-            return Err(fault.to_error());
+            return Err(error);
         }
 
         let msg = json!({
@@ -504,7 +511,7 @@ impl LspMuxClient {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => {
-                self.check_latched_fault().await?;
+                self.check_latched_fault()?;
                 Err(LspError::TransportClosed(format!(
                     "LSP server closed while awaiting `{method}` response"
                 )))
@@ -763,7 +770,7 @@ impl LspMuxClient {
                     }
                 }
             }
-            self.check_latched_fault().await?;
+            self.check_latched_fault()?;
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 let ledger = self.state.ledger.lock().await;
@@ -1129,9 +1136,13 @@ impl LspMuxClient {
     }
 
     /// 12. `shutdown`: Send LSP `shutdown` request + `exit` notification, close stdin,
-    ///     and terminate the entire supervised process group (`kill_tree`).
+    ///     and terminate the entire supervised process tree (`kill_tree`).
+    ///
+    /// A server that was revoked or has closed the connection gets no request, because nothing
+    /// would answer it.
     pub async fn shutdown(&self) -> Result<(), LspError> {
-        if !self.shut_down.swap(true, Ordering::SeqCst) {
+        let can_answer = self.is_usable();
+        if !self.shut_down.swap(true, Ordering::SeqCst) && can_answer {
             // Best-effort graceful LSP shutdown -> exit bounded by 1s before hard tree kill.
             #[expect(
                 clippy::let_underscore_must_use,
@@ -1141,6 +1152,10 @@ impl LspMuxClient {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
                 self.state.pending.lock().await.insert(id, tx);
+                // The reader may have ended since the check above, and then answers nothing.
+                if self.check_latched_fault().is_err() {
+                    return;
+                }
                 let shutdown_req = json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1192,7 +1207,7 @@ impl LspMuxClient {
                         clippy::let_underscore_must_use,
                         reason = "best-effort kill; the server may already have exited"
                     )]
-                    let _ = server.kill_group().await;
+                    let _ = server.kill().await;
                 }
             }
             SupervisedProcess::ExternalStreams => {}
@@ -1362,7 +1377,7 @@ async fn run_reader_loop<R>(
         }
     };
 
-    *state.latched_fault.lock().await = Some(fault.clone());
+    let fault = state.latched_fault.get_or_init(|| fault);
     let drained: Vec<_> = state
         .pending
         .lock()
