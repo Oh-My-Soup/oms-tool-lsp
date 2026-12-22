@@ -1530,3 +1530,32 @@ async fn overlapping_calls_keep_the_running_server() {
     }
     tool.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn a_file_that_the_server_has_not_checked_is_not_called_clean() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
+    );
+    let diagnostics = async |file: &str| {
+        let args = serde_json::json!({ "op": "diagnostics", "file": file });
+        let output = call_with_own_capabilities(&tool, args)
+            .await
+            .expect("diagnostics");
+        match output.content_blocks.as_slice() {
+            [ContentBlock::Text { text }] => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        }
+    };
+    // The mock server checks only open files.
+    assert!(diagnostics("a.rs").await.contains("has not reported"));
+    let open = serde_json::json!({ "op": "did_open", "file": "a.rs", "text": "fn a() {}" });
+    call_with_own_capabilities(&tool, open).await.expect("open");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while diagnostics("a.rs").await != "No diagnostics." {
+        assert!(Instant::now() < deadline, "the report did not come");
+    }
+    tool.shutdown_all().await;
+}

@@ -241,3 +241,23 @@ async fn a_document_that_was_not_sent_does_not_count_as_open() {
         None
     );
 }
+
+#[tokio::test]
+async fn failed_diagnostics_are_not_reported_as_none() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let (started, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    started.expect("initialize");
+    for answer in [
+        json!({ "error": { "code": -32603, "message": "crashed" } }),
+        json!({ "result": { "kind": "full", "items": [{ "message": "no range" }] } }),
+    ] {
+        let (diagnostics, ()) = tokio::join!(
+            client.diagnostics(Some("a.rs")),
+            server.answer("textDocument/diagnostic", answer),
+        );
+        assert!(diagnostics.is_err(), "{diagnostics:?}");
+    }
+}

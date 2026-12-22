@@ -100,7 +100,9 @@ pub(super) async fn run_operation(
                     lines.push(diagnostic.format_line(&snap.relative_path));
                 }
             }
-            let text = if lines.is_empty() {
+            let text = if snapshots.is_empty() {
+                "The language server has not reported diagnostics yet.".to_owned()
+            } else if lines.is_empty() {
                 "No diagnostics.".to_owned()
             } else {
                 lines.join("\n")

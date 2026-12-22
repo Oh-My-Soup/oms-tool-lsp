@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Handshake, LspMuxClient};
 use crate::{
@@ -52,82 +52,68 @@ impl LspMuxClient {
         }
     }
 
-    /// 4. `diagnostics`: Query the live [`DiagnosticsLedger`] (populated by `publishDiagnostics`
-    ///    and `textDocument/diagnostic` pull queries when supported by the server).
+    /// 4. `diagnostics`: Query the live [`DiagnosticsLedger`](crate::DiagnosticsLedger) (populated by
+    ///    `publishDiagnostics` and `textDocument/diagnostic` pull queries when supported by the
+    ///    server).
+    ///
+    /// The result is empty if the server has not reported on the file yet.
     pub async fn diagnostics(
         &self,
         uri_or_path: Option<&str>,
     ) -> Result<Vec<FileDiagnosticsSnapshot>, LspError> {
-        if let Some(target) = uri_or_path {
-            let contained = self.workspace.resolve_contained(target)?;
-            let supports_pull = matches!(
-                &*self.handshake.lock().await,
-                Handshake::Done(info) if info.supports_pull_diagnostics
-            );
-
-            if supports_pull {
-                if let Ok(resp) = self
-                    .send_request(
-                        "textDocument/diagnostic",
-                        json!({
-                            "textDocument": { "uri": contained.uri }
-                        }),
-                    )
-                    .await
-                {
-                    if let Some(items_val) = resp.get("items") {
-                        if let Ok(diags) =
-                            serde_json::from_value::<Vec<Diagnostic>>(items_val.clone())
-                        {
-                            let doc_ver = self
-                                .open_docs
-                                .lock()
-                                .await
-                                .get(&contained.uri)
-                                .map(|document| document.version);
-                            let snap = self.connection.ledger.lock().await.record(
-                                contained.uri.clone(),
-                                contained.relative_path.clone(),
-                                doc_ver,
-                                diags,
-                            );
-                            return Ok(vec![snap]);
-                        }
-                    }
-                }
-            } else {
-                // Allow a brief non-blocking notification settle window if the document was just opened.
-                let expected_ver = self
-                    .open_docs
-                    .lock()
-                    .await
-                    .get(&contained.uri)
-                    .map(|document| document.version);
-                let _ = self
-                    .wait_for_diagnostics(&contained.uri, expected_ver, Duration::from_millis(100))
-                    .await?;
-            }
-
-            let ledger = self.connection.ledger.lock().await;
-            let snap = ledger
-                .get(&contained.uri)
-                .cloned()
-                .unwrap_or(FileDiagnosticsSnapshot {
-                    uri: contained.uri,
-                    relative_path: contained.relative_path,
-                    version: None,
-                    diagnostics: Vec::new(),
-                    fresh_messages: Vec::new(),
-                    error_count: 0,
-                    warning_count: 0,
-                    info_count: 0,
-                    hint_count: 0,
-                    update_seq: ledger.update_seq(),
-                });
-            Ok(vec![snap])
-        } else {
-            let ledger = self.connection.ledger.lock().await;
-            Ok(ledger.all_snapshots())
+        let Some(target) = uri_or_path else {
+            return Ok(self.connection.ledger.lock().await.all_snapshots());
+        };
+        let contained = self.workspace.resolve_contained(target)?;
+        let version = self
+            .open_docs
+            .lock()
+            .await
+            .get(&contained.uri)
+            .map(|document| document.version);
+        let supports_pull = matches!(
+            &*self.handshake.lock().await,
+            Handshake::Done(info) if info.supports_pull_diagnostics
+        );
+        if !supports_pull {
+            // Allow a brief notification settle window if the document was just opened.
+            let published = self
+                .wait_for_diagnostics(&contained.uri, version, Duration::from_millis(100))
+                .await?;
+            return Ok(published.into_iter().collect());
         }
+
+        let published = self
+            .connection
+            .ledger
+            .lock()
+            .await
+            .get(&contained.uri)
+            .cloned();
+        let answer = self
+            .send_request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": contained.uri } }),
+            )
+            .await;
+        let mut report = match (answer, published) {
+            (Ok(report), _) => report,
+            // The server can refuse for a moment, and then the diagnostics that it published count.
+            (Err(LspError::ServerRpc { .. }), Some(published)) => return Ok(vec![published]),
+            (Err(error), _) => return Err(error),
+        };
+        let items = report.get_mut("items").map(Value::take).ok_or_else(|| {
+            LspError::Protocol("textDocument/diagnostic answer has no `items`".to_owned())
+        })?;
+        let diagnostics: Vec<Diagnostic> = serde_json::from_value(items).map_err(|error| {
+            LspError::Protocol(format!("invalid textDocument/diagnostic answer: {error}"))
+        })?;
+        let snapshot = self.connection.ledger.lock().await.record(
+            contained.uri,
+            contained.relative_path,
+            version,
+            diagnostics,
+        );
+        Ok(vec![snapshot])
     }
 }
