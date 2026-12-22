@@ -163,6 +163,22 @@ async fn a_server_that_does_not_read_blocks_neither_diagnostics_nor_the_end() {
 }
 
 #[tokio::test]
+async fn many_requests_at_once_are_all_answered() {
+    let (mut server, _client) = FakeServer::connect(64 * 1024);
+    for id in 1..=200 {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": "client/registerCapability" });
+        server.send(request).await;
+    }
+    for id in 1..=200 {
+        let answer = timeout(DEADLINE, server.next_message())
+            .await
+            .expect("an answer in time")
+            .expect("the connection must stay open");
+        assert_eq!(answer["id"], id);
+    }
+}
+
+#[tokio::test]
 async fn a_shutdown_wakes_up_everybody_who_waits() {
     let (_server, client) = FakeServer::connect(64 * 1024);
     let everybody = async {

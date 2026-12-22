@@ -23,9 +23,13 @@ use crate::{
     uri::WorkspaceRoot,
 };
 
-/// Answers to requests of the server that may wait to be sent. A server that has more of them open
-/// does not read its input.
+/// Answers to requests of the server that may wait to be sent. While there are more, nothing is read
+/// from the server.
 const MAX_QUEUED_REPLIES: usize = 64;
+
+/// How long the server may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After that
+/// it counts as one that does not read its input. Many requests at once are no fault.
+const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -252,7 +256,8 @@ impl Connection {
                 // Server -> Client request: respond with `result: null` so server never deadlocks.
                 (Some(id), Some(_)) => {
                     let reply = json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
-                    if let Err(mpsc::error::TrySendError::Full(_)) = replies.try_send(reply) {
+                    let queued = replies.send_timeout(reply, FULL_QUEUE_TIMEOUT).await;
+                    if queued.is_err() {
                         return ConnectionFault::Framing(format!(
                             "the server sent more than {MAX_QUEUED_REPLIES} requests without reading the answers"
                         ));
