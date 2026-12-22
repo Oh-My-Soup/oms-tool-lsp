@@ -12,9 +12,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsStr,
-    os::unix::process::CommandExt,
-    path::{Path, PathBuf},
-    process::Stdio,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,7 +20,10 @@ use std::{
     time::Duration,
 };
 
-use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
+use oms_confinement::{
+    ConfinedChild, ConfinementPolicy, ProcessGroupChild, StdioConfig, StdioMode, spawn_clean_env,
+    spawn_confined,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -162,9 +163,9 @@ impl LatchedTransportFault {
 
 enum SupervisedProcess {
     Confined(Arc<Mutex<Option<ConfinedChild>>>),
+    /// Dropping the child kills its process group.
     CleanEnv {
-        child: Box<Mutex<Option<tokio::process::Child>>>,
-        pgid: Option<u32>,
+        child: Box<Mutex<Option<ProcessGroupChild>>>,
     },
     ExternalStreams,
 }
@@ -265,28 +266,19 @@ impl LspMuxClient {
             authority.check_active()?;
         }
         let workspace = WorkspaceRoot::new(workspace_dir)?;
-        let program_path: PathBuf = program.as_ref().to_path_buf();
-
-        let mut std_cmd = std::process::Command::new(&program_path);
-        std_cmd
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear()
-            .process_group(0);
-
-        if workspace.as_path().is_dir() {
-            std_cmd.current_dir(workspace.as_path());
-        }
-        for (key, value) in &config.allowed_env {
-            std_cmd.env(key, value);
-        }
-
-        let mut cmd = tokio::process::Command::from(std_cmd);
-        cmd.kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|error| {
+        let program_path = program.as_ref();
+        let mut child = spawn_clean_env(
+            program_path,
+            args,
+            workspace.as_path().is_dir().then_some(workspace.as_path()),
+            &config.allowed_env,
+            StdioConfig::Custom {
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            },
+        )
+        .map_err(|error| {
             LspError::Io(format!(
                 "failed spawning LSP server `{}`: {error}",
                 program_path.display()
@@ -294,10 +286,10 @@ impl LspMuxClient {
         })?;
 
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
+        let stdin = child.take_stdin().ok_or_else(|| {
             LspError::TransportClosed("spawned LSP server missing piped stdin".to_owned())
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let stdout = child.take_stdout().ok_or_else(|| {
             LspError::TransportClosed("spawned LSP server missing piped stdout".to_owned())
         })?;
 
@@ -310,7 +302,6 @@ impl LspMuxClient {
             pid,
             SupervisedProcess::CleanEnv {
                 child: Box::new(Mutex::new(Some(child))),
-                pgid: pid,
             },
         ))
     }
@@ -1192,21 +1183,13 @@ impl LspMuxClient {
                     })?;
                 }
             }
-            SupervisedProcess::CleanEnv { child, pgid } => {
+            SupervisedProcess::CleanEnv { child } => {
                 if let Some(mut server) = child.lock().await.take() {
-                    if let Some(group_id) = *pgid {
-                        signal_process_group_kill(group_id);
-                    }
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "best-effort kill; the server may already have exited"
                     )]
-                    let _ = server.kill().await;
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort reap; the server may already have been reaped"
-                    )]
-                    let _ = server.wait().await;
+                    let _ = server.kill_group().await;
                 }
             }
             SupervisedProcess::ExternalStreams => {}
@@ -1263,33 +1246,16 @@ impl LspMuxClient {
 
 impl Drop for LspMuxClient {
     fn drop(&mut self) {
-        match self.process {
-            SupervisedProcess::Confined(ref slot) => {
-                if let Ok(mut guard) = slot.try_lock() {
-                    if let Some(ref mut child) = *guard {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort kill in Drop, which cannot report errors"
-                        )]
-                        let _ = child.start_kill_tree();
-                    }
+        if let SupervisedProcess::Confined(slot) = &self.process {
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(child) = guard.as_mut() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort kill in Drop, which cannot report errors"
+                    )]
+                    let _ = child.start_kill_tree();
                 }
             }
-            SupervisedProcess::CleanEnv { ref child, pgid } => {
-                if let Ok(mut guard) = child.try_lock() {
-                    if let Some(ref mut server) = *guard {
-                        if let Some(group_id) = pgid {
-                            signal_process_group_kill(group_id);
-                        }
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort kill in Drop, which cannot report errors"
-                        )]
-                        let _ = server.start_kill();
-                    }
-                }
-            }
-            SupervisedProcess::ExternalStreams => {}
         }
         if let Ok(mut guard) = self.reader_task.try_lock() {
             if let Some(handle) = guard.take() {
@@ -1305,25 +1271,6 @@ impl Drop for LspMuxClient {
 )]
 const fn timeout_millis(timeout: Duration) -> u64 {
     timeout.as_millis() as u64
-}
-
-fn signal_process_group_kill(pgid: u32) {
-    if pgid == 0 {
-        return;
-    }
-    let target = format!("-{pgid}");
-    for bin in ["/usr/bin/kill", "/bin/kill", "kill"] {
-        if std::process::Command::new(bin)
-            .args(["-s", "KILL", "--", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return;
-        }
-    }
 }
 
 async fn run_reader_loop<R>(

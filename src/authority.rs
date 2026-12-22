@@ -3,23 +3,14 @@
 //! (`oms_confinement::ConfinedChild::kill_tree`) for language server subprocesses
 //! (RFC-0001 v5 §4.3, R6, R15).
 
-use std::{
-    future::Future,
-    io,
-    process::ExitStatus,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::process::ExitStatus;
 
-use oms_confinement::{ConfinedChild, ConfinementPolicy};
+use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked};
 use oms_contracts::{AuthorizationDomain, CapabilitySpec, SessionId};
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
     delegate_capabilities,
 };
-use tokio::sync::Mutex;
 
 use crate::error::LspError;
 
@@ -138,52 +129,6 @@ pub fn capability_set_from_specs(
     }
 }
 
-/// A child whose whole process tree can be killed. Tests implement it to make a kill fail.
-trait KillChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
-}
-
-impl KillChild for ConfinedChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-        self.kill_tree()
-    }
-}
-
-/// Kill the child in every slot, even after one fails, and return the first error.
-///
-/// `slots` keeps the children that could not be killed, so another call retries them.
-async fn kill_children<Child: KillChild>(
-    slots: &mut Vec<Arc<Mutex<Option<Child>>>>,
-) -> io::Result<Vec<ExitStatus>> {
-    let mut statuses = Vec::with_capacity(slots.len());
-    let mut failed = Vec::new();
-    let mut first_error = None;
-    for slot in &*slots {
-        let mut guard = slot.lock().await;
-        let Some(child) = guard.as_mut() else {
-            continue;
-        };
-        let outcome = child.kill().await;
-        match outcome {
-            Ok(status) => {
-                *guard = None;
-                statuses.push(status);
-            }
-            Err(error) => {
-                failed.push(Arc::clone(slot));
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-    }
-    *slots = failed;
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(statuses),
-    }
-}
-
 /// Authority principal representing one language server subprocess bound to a parent session.
 ///
 /// Enforces RFC-0001 §4.3 transitive capability attenuation (`granted_caps ⊆ parent_caps`)
@@ -196,8 +141,7 @@ pub struct LspServerPrincipal {
     pub auth_domain: AuthorizationDomain,
     pub parent_caps: CapabilitySet,
     pub granted_caps: CapabilitySet,
-    revoked: AtomicBool,
-    attached_children: Mutex<Vec<Arc<Mutex<Option<ConfinedChild>>>>>,
+    children: RevocableChildren,
 }
 
 impl LspServerPrincipal {
@@ -266,8 +210,7 @@ impl LspServerPrincipal {
             auth_domain,
             parent_caps,
             granted_caps,
-            revoked: AtomicBool::new(false),
-            attached_children: Mutex::new(Vec::new()),
+            children: RevocableChildren::new(),
         })
     }
 
@@ -287,7 +230,7 @@ impl LspServerPrincipal {
 
     /// Returns `true` if parent revocation has been triggered.
     pub fn is_revoked(&self) -> bool {
-        self.revoked.load(Ordering::SeqCst)
+        self.children.is_revoked()
     }
 
     /// Fails closed with [`LspError::Revoked`] if this principal has been revoked.
@@ -337,27 +280,14 @@ impl LspServerPrincipal {
     }
 
     /// Attach a confined child handle so [`Self::revoke_parent`] immediately kills its process tree.
-    pub async fn attach_child(
-        &self,
-        child_slot: Arc<Mutex<Option<ConfinedChild>>>,
-    ) -> Result<(), LspError> {
-        let mut guard = self.attached_children.lock().await;
-        if self.is_revoked() {
-            drop(guard);
-            if let Some(mut child) = child_slot.lock().await.take() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the caller gets `Revoked` either way"
-                )]
-                let _ = child.kill_tree().await;
-            }
-            return Err(LspError::Revoked {
+    pub async fn attach_child(&self, child_slot: ChildSlot) -> Result<(), LspError> {
+        self.children
+            .attach(child_slot)
+            .await
+            .map_err(|Revoked| LspError::Revoked {
                 server_id: self.server_id.clone(),
                 session_id: self.session_id,
-            });
-        }
-        guard.push(child_slot);
-        Ok(())
+            })
     }
 
     /// Revoke parent authority and immediately terminate all attached confined LSP server process trees.
@@ -365,60 +295,8 @@ impl LspServerPrincipal {
     /// Every child is tried. If any kill fails, the first error is returned and the children
     /// that failed stay attached, so calling this again retries them.
     pub async fn revoke_parent(&self) -> Result<Vec<ExitStatus>, LspError> {
-        self.revoked.store(true, Ordering::SeqCst);
-        let mut slots = self.attached_children.lock().await;
-        kill_children(&mut slots).await.map_err(|error| {
+        self.children.revoke().await.map_err(|error| {
             LspError::Io(format!("kill_tree failed during LSP revocation: {error}"))
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::future::ready;
-
-    use super::*;
-
-    struct FakeChild {
-        name: &'static str,
-        failures_left: u32,
-    }
-
-    impl KillChild for FakeChild {
-        fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-            ready(match self.failures_left.checked_sub(1) {
-                Some(left) => {
-                    self.failures_left = left;
-                    Err(io::Error::other(self.name))
-                }
-                None => Ok(ExitStatus::default()),
-            })
-        }
-    }
-
-    fn slot(name: &'static str, failures_left: u32) -> Arc<Mutex<Option<FakeChild>>> {
-        Arc::new(Mutex::new(Some(FakeChild {
-            name,
-            failures_left,
-        })))
-    }
-
-    #[tokio::test]
-    async fn failed_kill_does_not_stop_the_others_and_is_retried() {
-        let second = slot("second", 0);
-        let mut slots = vec![slot("first", 1), Arc::clone(&second), slot("third", 1)];
-
-        let error = kill_children(&mut slots)
-            .await
-            .expect_err("a failed kill must be reported");
-        assert_eq!(error.to_string(), "first");
-        assert!(second.lock().await.is_none(), "second child must be killed");
-        assert_eq!(slots.len(), 2, "failed children must stay tracked");
-
-        let statuses = kill_children(&mut slots)
-            .await
-            .expect("the retry must kill the remaining children");
-        assert_eq!(statuses.len(), 2);
-        assert!(slots.is_empty());
     }
 }

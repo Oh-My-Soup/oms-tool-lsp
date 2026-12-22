@@ -17,9 +17,10 @@ path = "src/bin/oms_mock_lsp_server.rs"
 
 [dependencies]
 async-trait = "0.1"
-oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
 serde = { version = "1", features = ["derive"] }
@@ -37,7 +38,6 @@ tokio = { version = "1", features = [
 ] }
 
 [dev-dependencies]
-semver = "1"
 tempfile = "3"
 
 [lints.rust]

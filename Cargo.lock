@@ -125,6 +125,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "zlib-rs",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -267,6 +276,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-platform-fs-safe"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+]
+
+[[package]]
 name = "oms-sdk"
 version = "0.1.0"
 dependencies = [
@@ -274,7 +291,6 @@ dependencies = [
  "oms-contracts",
  "oms-wire",
  "serde",
- "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -287,9 +303,9 @@ dependencies = [
  "oms-confinement",
  "oms-contracts",
  "oms-kernel",
+ "oms-platform-fs-safe",
  "oms-sdk",
  "oms-wire",
- "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -864,6 +880,12 @@ checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

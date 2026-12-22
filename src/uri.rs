@@ -14,49 +14,34 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use oms_platform_fs_safe::{
+    WorkspaceBoundary, WorkspacePathError, check_path_text, normalize_without_parent,
+};
+
 use crate::error::LspError;
 
 /// Normalized workspace root anchor used for fail-closed URI/path containment checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRoot {
-    lexical_root: PathBuf,
-    canonical_root: Option<PathBuf>,
+    boundary: WorkspaceBoundary,
 }
 
 impl WorkspaceRoot {
     /// Construct a [`WorkspaceRoot`] from an absolute workspace directory path.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, LspError> {
-        let raw = root.as_ref();
-        if !raw.is_absolute() {
-            return Err(LspError::InvalidArgument(format!(
-                "workspace_root `{}` must be an absolute path",
-                raw.display()
-            )));
-        }
-        let lexical_root = normalize_lexical_no_parent(raw, "workspace_root")?;
-        let canonical_root = std::fs::canonicalize(&lexical_root).ok();
-        Ok(Self {
-            lexical_root,
-            canonical_root,
-        })
+        let boundary = WorkspaceBoundary::new(root.as_ref())
+            .map_err(|error| path_error(error, "workspace_root"))?;
+        Ok(Self { boundary })
     }
 
     /// Lexical absolute path of the workspace root.
     pub fn as_path(&self) -> &Path {
-        &self.lexical_root
+        self.boundary.as_path()
     }
 
     /// Canonical `file://` URI for the workspace root.
     pub fn root_uri(&self) -> String {
-        path_to_file_uri(&self.lexical_root)
-    }
-
-    /// Return the cached canonical workspace root, lazily re-canonicalizing `lexical_root`
-    /// if the directory was created after [`WorkspaceRoot::new`] ran.
-    fn effective_canonical_root(&self) -> Option<PathBuf> {
-        self.canonical_root
-            .clone()
-            .or_else(|| std::fs::canonicalize(&self.lexical_root).ok())
+        path_to_file_uri(self.as_path())
     }
 
     /// Validate an input argument (either a `file://` URI or a relative/absolute file path)
@@ -66,26 +51,9 @@ impl WorkspaceRoot {
     /// non-`file://` scheme, resolves outside `workspace_root`, or escapes via symlink
     /// (including dangling symlinks).
     pub fn resolve_contained(&self, raw_uri_or_path: &str) -> Result<ContainedUri, LspError> {
-        let trimmed = raw_uri_or_path.trim();
-        if trimmed.is_empty() {
-            return Err(LspError::InvalidArgument(
-                "file path or URI must not be empty".to_owned(),
-            ));
-        }
-        if trimmed.contains('\0') || trimmed.contains('\\') {
-            return Err(LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: "NUL byte or backslash is forbidden".to_owned(),
-            });
-        }
-        if trimmed.starts_with('~') {
-            return Err(LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: "home-directory tilde expansion is outside workspace".to_owned(),
-            });
-        }
-
-        let candidate_path = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let trimmed =
+            check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
+        let path = if let Some(rest) = trimmed.strip_prefix("file://") {
             parse_file_uri_body(trimmed, rest)?
         } else if trimmed.contains("://") {
             return Err(LspError::OutsideWorkspace {
@@ -93,69 +61,16 @@ impl WorkspaceRoot {
                 reason: "only `file://` URIs are permitted".to_owned(),
             });
         } else {
-            let path = Path::new(trimmed);
-            if path.is_absolute() {
-                normalize_lexical_no_parent(path, raw_uri_or_path)?
-            } else {
-                let rel_checked = normalize_relative_no_parent(path, raw_uri_or_path)?;
-                self.lexical_root.join(rel_checked)
-            }
+            PathBuf::from(trimmed)
         };
-
-        let canon_root = self.effective_canonical_root();
-
-        // Check lexical containment first (`Path::starts_with` compares whole path components).
-        let (effective_root, effective_path) = if candidate_path.starts_with(&self.lexical_root) {
-            (&self.lexical_root, candidate_path)
-        } else if let Some(ref cr) = canon_root {
-            if candidate_path.starts_with(cr) {
-                (cr, candidate_path)
-            } else {
-                return Err(LspError::OutsideWorkspace {
-                    target: raw_uri_or_path.to_owned(),
-                    reason: format!(
-                        "resolved path `{}` is outside workspace root `{}`",
-                        candidate_path.display(),
-                        self.lexical_root.display()
-                    ),
-                });
-            }
-        } else {
-            return Err(LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: format!(
-                    "resolved path `{}` is outside workspace root `{}`",
-                    candidate_path.display(),
-                    self.lexical_root.display()
-                ),
-            });
-        };
-
-        // If workspace exists on disk, verify no existing or dangling symlink escapes canonical root.
-        if let Some(ref cr) = canon_root {
-            verify_no_symlink_escape(&effective_path, effective_root, cr, raw_uri_or_path)?;
-        }
-
-        let rel_path = effective_path.strip_prefix(effective_root).map_err(|_| {
-            LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: "path is not beneath workspace root".to_owned(),
-            }
-        })?;
-
-        let relative_slash = components_to_slash_string(rel_path);
-        // Normalize output path onto `lexical_root` so URIs have a single canonical spelling.
-        let normalized_abs = if rel_path.as_os_str().is_empty() {
-            self.lexical_root.clone()
-        } else {
-            self.lexical_root.join(rel_path)
-        };
-        let uri = path_to_file_uri(&normalized_abs);
-
+        let contained = self
+            .boundary
+            .resolve(&path)
+            .map_err(|error| path_error(error, raw_uri_or_path))?;
         Ok(ContainedUri {
-            uri,
-            abs_path: normalized_abs,
-            relative_path: relative_slash,
+            uri: path_to_file_uri(&contained.absolute),
+            relative_path: components_to_slash_string(&contained.relative),
+            abs_path: contained.absolute,
         })
     }
 
@@ -181,7 +96,7 @@ impl WorkspaceRoot {
         }
         check_no_git_segment(&contained.relative_path, raw_uri)?;
 
-        if let Some(canon_root) = self.effective_canonical_root() {
+        if let Some(canon_root) = self.boundary.canonical_root() {
             let canon_full =
                 resolve_canonical_with_tail(&contained.abs_path, &canon_root, raw_uri)?;
             let canon_rel =
@@ -290,64 +205,26 @@ fn parse_file_uri_body(full_uri: &str, after_scheme: &str) -> Result<PathBuf, Ls
         });
     }
 
-    normalize_lexical_no_parent(path, full_uri)
+    normalize_without_parent(path).map_err(|error| path_error(error, full_uri))
 }
 
-fn normalize_lexical_no_parent(path: &Path, label: &str) -> Result<PathBuf, LspError> {
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => normalized.push("/"),
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                if seg == ".." {
-                    return Err(LspError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: "parent directory traversal `..` is forbidden".to_owned(),
-                    });
-                }
-                normalized.push(seg);
-            }
-            Component::ParentDir => {
-                return Err(LspError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: "parent directory traversal `..` is forbidden".to_owned(),
-                });
-            }
-            Component::Prefix(_) => {
-                return Err(LspError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: "platform prefix components are unsupported".to_owned(),
-                });
-            }
+fn path_error(error: WorkspacePathError, target: &str) -> LspError {
+    let reason = match error {
+        WorkspacePathError::RootNotAbsolute { .. } => {
+            return LspError::InvalidArgument(error.to_string());
         }
-    }
-    Ok(normalized)
-}
-
-fn normalize_relative_no_parent(path: &Path, label: &str) -> Result<PathBuf, LspError> {
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                if seg == ".." {
-                    return Err(LspError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: "parent directory traversal `..` is forbidden".to_owned(),
-                    });
-                }
-                normalized.push(seg);
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(LspError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: "parent directory traversal `..` is forbidden".to_owned(),
-                });
-            }
+        WorkspacePathError::Empty => {
+            return LspError::InvalidArgument("file path or URI must not be empty".to_owned());
         }
+        WorkspacePathError::HomeDirectory => {
+            "home-directory tilde expansion is outside workspace".to_owned()
+        }
+        other => other.to_string(),
+    };
+    LspError::OutsideWorkspace {
+        target: target.to_owned(),
+        reason,
     }
-    Ok(normalized)
 }
 
 fn check_no_git_segment(relative_slash: &str, raw_uri: &str) -> Result<(), LspError> {
@@ -359,54 +236,6 @@ fn check_no_git_segment(relative_slash: &str, raw_uri: &str) -> Result<(), LspEr
                     .to_owned(),
             });
         }
-    }
-    Ok(())
-}
-
-fn verify_no_symlink_escape(
-    candidate: &Path,
-    effective_root: &Path,
-    canonical_root: &Path,
-    label: &str,
-) -> Result<(), LspError> {
-    let mut cursor: Option<&Path> = Some(candidate);
-    while let Some(current) = cursor {
-        if current == effective_root || current == canonical_root {
-            break;
-        }
-        match std::fs::symlink_metadata(current) {
-            Ok(meta) => {
-                let canon = std::fs::canonicalize(current).map_err(|error| {
-                    let kind = if meta.file_type().is_symlink() {
-                        "dangling or unresolvable symlink"
-                    } else {
-                        "failed canonicalizing path"
-                    };
-                    LspError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: format!("{kind} `{}`: {error}", current.display()),
-                    }
-                })?;
-                if !canon.starts_with(canonical_root) {
-                    return Err(LspError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: format!(
-                            "symlink escapes workspace root (`{}` -> `{}`)",
-                            current.display(),
-                            canon.display()
-                        ),
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(LspError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: format!("failed inspecting path `{}`: {err}", current.display()),
-                });
-            }
-        }
-        cursor = current.parent();
     }
     Ok(())
 }

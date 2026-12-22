@@ -10,6 +10,7 @@
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use oms_contracts::ConnectionEpoch;
+use oms_sdk::{parse_connection_epoch, run_stdio_server};
 use oms_tool_lsp::{LspExecutionMode, LspToolConfig, serve_tool_stdio};
 
 struct CliOptions {
@@ -42,9 +43,9 @@ where
             let val = iter
                 .next()
                 .ok_or_else(|| "missing value for --connection-epoch".to_owned())?;
-            connection_epoch = parse_epoch(&val)?;
+            connection_epoch = parse_connection_epoch(&val)?;
         } else if let Some(val) = arg.strip_prefix("--connection-epoch=") {
-            connection_epoch = parse_epoch(val)?;
+            connection_epoch = parse_connection_epoch(val)?;
         } else if arg == "--workspace-dir" {
             let val = iter
                 .next()
@@ -114,16 +115,6 @@ where
     })
 }
 
-fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
-    let val: u64 = raw
-        .parse()
-        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
-    if val == 0 {
-        return Err("--connection-epoch must be >= 1".to_owned());
-    }
-    Ok(ConnectionEpoch::new(val))
-}
-
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
         Ok(options) => options,
@@ -147,25 +138,8 @@ fn main() -> ExitCode {
         config = config.with_execution_mode(LspExecutionMode::OsConfined);
     }
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("oms-tool-lsp: failed to build Tokio current_thread runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let result = rt.block_on(serve_tool_stdio(config, opts.connection_epoch));
-    rt.shutdown_timeout(Duration::from_millis(250));
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("oms-tool-lsp: RPC server exited with error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    run_stdio_server(
+        "oms-tool-lsp",
+        serve_tool_stdio(config, opts.connection_epoch),
+    )
 }
