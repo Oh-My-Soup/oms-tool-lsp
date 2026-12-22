@@ -52,6 +52,15 @@ impl LspMuxClient {
         }
     }
 
+    /// The version of an open document, if `snapshot` is about an older one.
+    pub(crate) async fn newer_version(&self, snapshot: &FileDiagnosticsSnapshot) -> Option<i64> {
+        let checked = snapshot.version?;
+        let docs = self.open_docs.lock().await;
+        docs.get(&snapshot.uri)
+            .map(|document| document.version)
+            .filter(|&current| current > checked)
+    }
+
     /// 4. `diagnostics`: Query the live [`DiagnosticsLedger`](crate::DiagnosticsLedger) (populated by
     ///    `publishDiagnostics` and `textDocument/diagnostic` pull queries when supported by the
     ///    server).

@@ -96,6 +96,12 @@ pub(super) async fn run_operation(
             for snap in &snapshots {
                 total_errors += snap.error_count;
                 total_warnings += snap.warning_count;
+                if let Some(current) = client.newer_version(snap).await {
+                    lines.push(format!(
+                        "The language server has not reported on version {current} of `{}` yet. Its last report is about an older text.",
+                        snap.relative_path
+                    ));
+                }
                 for diagnostic in &snap.diagnostics {
                     lines.push(diagnostic.format_line(&snap.relative_path));
                 }

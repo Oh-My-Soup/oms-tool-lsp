@@ -5,7 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use oms_contracts::{
-    BranchId, LogicalCallId, SessionId, ToolInvocation, ToolOutput, TurnId,
+    BranchId, ContentBlock, LogicalCallId, SessionId, ToolInvocation, ToolOutput, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
@@ -328,6 +328,48 @@ async fn failed_diagnostics_are_not_reported_as_none() {
         );
         assert!(diagnostics.is_err(), "{diagnostics:?}");
     }
+}
+
+#[tokio::test]
+async fn diagnostics_of_an_older_version_are_marked() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+    let tool = tool_with_client(&server, &client);
+    let run = async |args: Value| match call(&tool, args, CancelSignal::never())
+        .await
+        .expect("the call succeeds")
+        .content_blocks
+        .as_slice()
+    {
+        [ContentBlock::Text { text }] => text.clone(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    tokio::join!(
+        run(json!({ "op": "did_open", "file": "a.rs", "text": "fn a() {}" })),
+        server.start(json!({})),
+    );
+    let uri = path_to_file_uri(&server.workspace.path().join("a.rs"));
+    let published = json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": { "uri": uri, "version": 1, "diagnostics": [] },
+    });
+    server.send(published).await;
+    client
+        .wait_for_diagnostics("a.rs", Some(1), DEADLINE)
+        .await
+        .expect("wait")
+        .expect("the diagnostics were sent");
+    let ask = json!({ "op": "diagnostics", "file": "a.rs" });
+    assert_eq!(run(ask.clone()).await, "No diagnostics.");
+
+    run(json!({ "op": "did_change", "file": "a.rs", "text": "fn a( {}" })).await;
+    let outdated = run(ask).await;
+    assert!(
+        outdated.contains("not reported on version 2 of `a.rs`"),
+        "{outdated}"
+    );
+    assert!(!outdated.contains("No diagnostics."), "{outdated}");
 }
 
 #[test]
