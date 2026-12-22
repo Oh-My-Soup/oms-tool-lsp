@@ -1,0 +1,370 @@
+//! The connection to a language server: frames in both directions, who waits for which answer, and
+//! the diagnostics that the server publishes.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    sync::{Notify, mpsc, oneshot},
+};
+
+use crate::{
+    error::LspError,
+    framing::{encode_lsp_frame, read_lsp_frame, write_encoded_frame},
+    types::{DiagnosticsLedger, PublishDiagnosticsParams},
+    uri::WorkspaceRoot,
+};
+
+/// Answers to requests of the server that may wait to be sent. A server that has more of them open
+/// does not read its input.
+const MAX_QUEUED_REPLIES: usize = 64;
+
+pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
+type Answer = Result<Value, LspError>;
+
+/// Why the connection ended.
+#[derive(Debug, Clone)]
+pub(super) enum ConnectionFault {
+    FrameTooLarge {
+        content_length: u64,
+        max_frame_bytes: usize,
+    },
+    HeaderTooLarge {
+        max_header_bytes: usize,
+    },
+    Framing(String),
+    Closed(String),
+}
+
+impl ConnectionFault {
+    fn to_error(&self) -> LspError {
+        match self {
+            Self::FrameTooLarge {
+                content_length,
+                max_frame_bytes,
+            } => LspError::FrameTooLarge {
+                content_length: *content_length,
+                max_frame_bytes: *max_frame_bytes,
+            },
+            Self::HeaderTooLarge { max_header_bytes } => LspError::HeaderTooLarge {
+                max_header_bytes: *max_header_bytes,
+            },
+            Self::Framing(msg) => LspError::Framing(msg.clone()),
+            Self::Closed(msg) => LspError::TransportClosed(msg.clone()),
+        }
+    }
+
+    fn from_error(err: &LspError) -> Self {
+        match err {
+            LspError::FrameTooLarge {
+                content_length,
+                max_frame_bytes,
+            } => Self::FrameTooLarge {
+                content_length: *content_length,
+                max_frame_bytes: *max_frame_bytes,
+            },
+            LspError::HeaderTooLarge { max_header_bytes } => Self::HeaderTooLarge {
+                max_header_bytes: *max_header_bytes,
+            },
+            LspError::Framing(msg) => Self::Framing(msg.clone()),
+            other => Self::Closed(other.to_string()),
+        }
+    }
+}
+
+/// The input of the server.
+struct FrameWriter {
+    /// Taken for the time of a write. If the write is dropped or fails, half a frame may be in the
+    /// pipe, and the pipe is closed instead of put back.
+    pipe: tokio::sync::Mutex<Option<BoxAsyncWrite>>,
+    max_frame_bytes: usize,
+}
+
+impl FrameWriter {
+    async fn send(&self, message: &Value) -> Result<(), LspError> {
+        let frame = encode_lsp_frame(message, self.max_frame_bytes)?;
+        let mut slot = self.pipe.lock().await;
+        let mut pipe = slot
+            .take()
+            .ok_or_else(|| LspError::TransportClosed("LSP stdin pipe is closed".to_owned()))?;
+        write_encoded_frame(&mut pipe, &frame).await?;
+        *slot = Some(pipe);
+        Ok(())
+    }
+}
+
+pub(super) struct Connection {
+    workspace: WorkspaceRoot,
+    writer: FrameWriter,
+    /// The requests without an answer, by their ID.
+    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    pub(super) ledger: tokio::sync::Mutex<DiagnosticsLedger>,
+    /// Notified after new diagnostics and at the end of the connection.
+    pub(super) changed: Notify,
+    /// Set once, when the connection ends.
+    fault: OnceLock<ConnectionFault>,
+    next_id: AtomicU64,
+}
+
+impl Connection {
+    pub(super) fn new(
+        workspace: WorkspaceRoot,
+        writer: BoxAsyncWrite,
+        max_frame_bytes: usize,
+    ) -> Self {
+        Self {
+            workspace,
+            writer: FrameWriter {
+                pipe: tokio::sync::Mutex::new(Some(writer)),
+                max_frame_bytes,
+            },
+            pending: Mutex::new(HashMap::new()),
+            ledger: tokio::sync::Mutex::new(DiagnosticsLedger::new()),
+            changed: Notify::new(),
+            fault: OnceLock::new(),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn lock_pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Answer>>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// # Errors
+    ///
+    /// The reason if the connection has ended.
+    pub(super) fn check_open(&self) -> Result<(), LspError> {
+        self.fault
+            .get()
+            .map_or(Ok(()), |fault| Err(fault.to_error()))
+    }
+
+    /// Whether messages can still be sent. A pipe that another call uses counts as open.
+    pub(super) fn is_open(&self) -> bool {
+        let is_pipe_closed = self.writer.pipe.try_lock().is_ok_and(|pipe| pipe.is_none());
+        self.fault.get().is_none() && !is_pipe_closed
+    }
+
+    pub(super) async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(), LspError> {
+        self.check_open()?;
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        tokio::time::timeout(timeout, self.writer.send(&message))
+            .await
+            .unwrap_or_else(|_elapsed| Err(timeout_error(method, timeout)))
+    }
+
+    /// Send a request and wait for its answer. `timeout` counts for sending it, and again for its
+    /// answer.
+    pub(super) async fn request(&self, method: &str, params: Value, timeout: Duration) -> Answer {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, answer) = oneshot::channel();
+        self.lock_pending().insert(id, sender);
+        let _pending = PendingRequest {
+            connection: self,
+            id,
+        };
+        // Only now, because `end` answers the requests that it finds after it set the fault.
+        self.check_open()?;
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        tokio::time::timeout(timeout, self.writer.send(&message))
+            .await
+            .unwrap_or_else(|_elapsed| Err(timeout_error(method, timeout)))?;
+
+        match tokio::time::timeout(timeout, answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_closed)) => Err(LspError::TransportClosed(format!(
+                "LSP server closed while awaiting `{method}` response"
+            ))),
+            Err(_elapsed) => Err(timeout_error(method, timeout)),
+        }
+    }
+
+    /// Exchange messages with the server until it closes its output or breaks the protocol.
+    pub(super) async fn run<R>(self: Arc<Self>, reader: R, max_header_bytes: usize)
+    where
+        R: AsyncRead + Unpin,
+    {
+        let (replies, mut queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
+        let receive = async {
+            let fault = self.read_messages(reader, max_header_bytes, replies).await;
+            self.end(fault);
+        };
+        // The server may write a lot before it reads its input again. If the reader wrote the
+        // replies itself, both sides could wait for each other.
+        let reply = async {
+            while let Some(message) = queued_replies.recv().await {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a broken connection also ends the reader, which reports it"
+                )]
+                let _ = self.writer.send(&message).await;
+            }
+        };
+        tokio::join!(receive, reply);
+    }
+
+    async fn read_messages<R>(
+        &self,
+        reader: R,
+        max_header_bytes: usize,
+        replies: mpsc::Sender<Value>,
+    ) -> ConnectionFault
+    where
+        R: AsyncRead + Unpin,
+    {
+        let mut reader = BufReader::new(reader);
+        loop {
+            let frame = read_lsp_frame(&mut reader, max_header_bytes, self.writer.max_frame_bytes);
+            let mut message = match frame.await {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    return ConnectionFault::Closed("LSP server closed stdout (EOF)".to_owned());
+                }
+                Err(error) => return ConnectionFault::from_error(&error),
+            };
+            let id = message.get("id").filter(|id| !id.is_null());
+            let method = message.get("method").and_then(Value::as_str);
+            match (id, method) {
+                // Server -> Client request: respond with `result: null` so server never deadlocks.
+                (Some(id), Some(_)) => {
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
+                    if let Err(mpsc::error::TrySendError::Full(_)) = replies.try_send(reply) {
+                        return ConnectionFault::Framing(format!(
+                            "the server sent more than {MAX_QUEUED_REPLIES} requests without reading the answers"
+                        ));
+                    }
+                }
+                (Some(id), None) => {
+                    let waiting =
+                        parse_jsonrpc_u64_id(id).and_then(|id| self.lock_pending().remove(&id));
+                    if let Some(sender) = waiting {
+                        answer_request(sender, extract_jsonrpc_outcome(&message));
+                    }
+                }
+                (None, Some("textDocument/publishDiagnostics")) => {
+                    if let Some(params) = message.get_mut("params").map(Value::take) {
+                        self.record_diagnostics(params).await;
+                    }
+                }
+                (None, _) => {}
+            }
+        }
+    }
+
+    /// Files outside the workspace are ignored.
+    async fn record_diagnostics(&self, params: Value) {
+        let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) else {
+            return;
+        };
+        let Ok(contained) = self.workspace.resolve_contained(&params.uri) else {
+            return;
+        };
+        self.ledger.lock().await.record(
+            contained.uri,
+            contained.relative_path,
+            params.version,
+            params.diagnostics,
+        );
+        self.changed.notify_waiters();
+    }
+
+    /// Mark the connection as ended and wake up everybody who waits for the server. Only the first
+    /// fault counts.
+    pub(super) fn end(&self, fault: ConnectionFault) {
+        let fault = self.fault.get_or_init(|| fault);
+        let unanswered = std::mem::take(&mut *self.lock_pending());
+        for sender in unanswered.into_values() {
+            answer_request(sender, Err(fault.to_error()));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Close the input of the server.
+    pub(super) async fn close_writer(&self) {
+        drop(self.writer.pipe.lock().await.take());
+    }
+}
+
+/// Dropping this gives the answer up.
+struct PendingRequest<'a> {
+    connection: &'a Connection,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.connection.lock_pending().remove(&self.id);
+    }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the request may have been given up, and then nobody needs its answer"
+)]
+fn answer_request(sender: oneshot::Sender<Answer>, answer: Answer) {
+    let _ = sender.send(answer);
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "request timeouts are far below u64::MAX milliseconds"
+)]
+fn timeout_error(method: &str, timeout: Duration) -> LspError {
+    LspError::Timeout {
+        method: method.to_owned(),
+        timeout_ms: timeout.as_millis() as u64,
+    }
+}
+
+fn parse_jsonrpc_u64_id(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+}
+
+fn extract_jsonrpc_outcome(msg: &Value) -> Result<Value, LspError> {
+    if let Some(err_obj) = msg.get("error") {
+        if !err_obj.is_null() {
+            let code = err_obj
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(-32603);
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown LSP JSON-RPC error")
+                .to_owned();
+            let data = err_obj.get("data").cloned();
+            return Err(LspError::ServerRpc {
+                code,
+                message,
+                data,
+            });
+        }
+    }
+    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}

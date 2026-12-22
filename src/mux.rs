@@ -9,17 +9,19 @@
 //! - Immutable [`WorkspaceEditProposal`] construction on `rename` & `code_action` rejecting any
 //!   outside-workspace URI (`file:///etc/passwd`, `~/.bashrc`, `../escape.rs`) or protected `.git/` target.
 
+mod connection;
 mod diagnostics;
 mod documents;
 mod queries;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::OsStr,
+    io,
     path::Path,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -31,21 +33,25 @@ use oms_confinement::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
-    sync::{Mutex, Notify, oneshot},
+    io::{AsyncRead, AsyncWrite},
+    sync::Mutex,
+    task::AbortHandle,
 };
 
+use self::connection::{BoxAsyncWrite, Connection, ConnectionFault};
 pub use self::{documents::OpenDocumentState, queries::DocumentSymbolsResult};
 use crate::{
     authority::LspServerPrincipal,
     error::LspError,
-    framing::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, read_lsp_frame, write_lsp_frame},
-    types::{DiagnosticsLedger, PublishDiagnosticsParams},
+    framing::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES},
     uri::WorkspaceRoot,
 };
 
 /// Default per-request JSON-RPC timeout (15 seconds).
 pub const DEFAULT_LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a server may take to end by itself before it is killed.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Sanitized environment allowlist passed to spawned language server subprocesses.
 pub fn default_sanitized_lsp_env(workspace_dir: &Path) -> Vec<(String, String)> {
@@ -95,55 +101,6 @@ pub struct LspInitializeResult {
     pub supports_pull_diagnostics: bool,
 }
 
-#[derive(Debug, Clone)]
-enum LatchedTransportFault {
-    FrameTooLarge {
-        content_length: u64,
-        max_frame_bytes: usize,
-    },
-    HeaderTooLarge {
-        max_header_bytes: usize,
-    },
-    Framing(String),
-    Closed(String),
-}
-
-impl LatchedTransportFault {
-    fn to_error(&self) -> LspError {
-        match self {
-            Self::FrameTooLarge {
-                content_length,
-                max_frame_bytes,
-            } => LspError::FrameTooLarge {
-                content_length: *content_length,
-                max_frame_bytes: *max_frame_bytes,
-            },
-            Self::HeaderTooLarge { max_header_bytes } => LspError::HeaderTooLarge {
-                max_header_bytes: *max_header_bytes,
-            },
-            Self::Framing(msg) => LspError::Framing(msg.clone()),
-            Self::Closed(msg) => LspError::TransportClosed(msg.clone()),
-        }
-    }
-
-    fn from_lsp_error(err: &LspError) -> Self {
-        match err {
-            LspError::FrameTooLarge {
-                content_length,
-                max_frame_bytes,
-            } => Self::FrameTooLarge {
-                content_length: *content_length,
-                max_frame_bytes: *max_frame_bytes,
-            },
-            LspError::HeaderTooLarge { max_header_bytes } => Self::HeaderTooLarge {
-                max_header_bytes: *max_header_bytes,
-            },
-            LspError::Framing(msg) => Self::Framing(msg.clone()),
-            other => Self::Closed(other.to_string()),
-        }
-    }
-}
-
 /// Nobody reads the error stream of the server. A pipe would fill up and block it.
 const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
     stdin: StdioMode::Piped,
@@ -159,32 +116,20 @@ enum SupervisedProcess {
     ExternalStreams,
 }
 
-type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
-
-struct SharedMuxState {
-    workspace: WorkspaceRoot,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>,
-    ledger: Mutex<DiagnosticsLedger>,
-    diagnostics_notify: Notify,
-    /// Set once, when the reader ends.
-    latched_fault: OnceLock<LatchedTransportFault>,
-}
-
 /// Full-duplex LSP 3.17 `Content-Length` JSON-RPC 2.0 multiplexer with writethrough
 /// document tracking, live [`DiagnosticsLedger`], and process tree supervision.
 pub struct LspMuxClient {
     workspace: WorkspaceRoot,
     principal: Option<Arc<LspServerPrincipal>>,
     config: LspClientConfig,
-    writer: Arc<Mutex<Option<BoxAsyncWrite>>>,
-    state: Arc<SharedMuxState>,
+    connection: Arc<Connection>,
     open_docs: Mutex<BTreeMap<String, OpenDocumentState>>,
     init_state: Mutex<Option<LspInitializeResult>>,
-    next_id: AtomicU64,
     shut_down: AtomicBool,
     pid: Option<u32>,
     process: SupervisedProcess,
-    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Runs [`Connection::run`].
+    connection_task: AbortHandle,
 }
 
 impl LspMuxClient {
@@ -328,37 +273,25 @@ impl LspMuxClient {
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
-        let writer_arc = Arc::new(Mutex::new(Some(writer)));
-        let state = Arc::new(SharedMuxState {
-            workspace: workspace.clone(),
-            pending: Mutex::new(HashMap::new()),
-            ledger: Mutex::new(DiagnosticsLedger::new()),
-            diagnostics_notify: Notify::new(),
-            latched_fault: OnceLock::new(),
-        });
-
-        let reader_state = Arc::clone(&state);
-        let reader_writer = Arc::clone(&writer_arc);
-        let max_header = config.max_header_bytes;
-        let max_frame = config.max_frame_bytes;
-
-        let handle = tokio::spawn(async move {
-            run_reader_loop(reader, reader_writer, reader_state, max_header, max_frame).await;
-        });
+        let connection = Arc::new(Connection::new(
+            workspace.clone(),
+            writer,
+            config.max_frame_bytes,
+        ));
+        let running = Arc::clone(&connection).run(reader, config.max_header_bytes);
+        let connection_task = tokio::spawn(running).abort_handle();
 
         Self {
             workspace,
             principal,
             config,
-            writer: writer_arc,
-            state,
+            connection,
             open_docs: Mutex::new(BTreeMap::new()),
             init_state: Mutex::new(None),
-            next_id: AtomicU64::new(1),
             shut_down: AtomicBool::new(false),
             pid,
             process,
-            reader_task: Mutex::new(Some(handle)),
+            connection_task,
         }
     }
 
@@ -389,117 +322,27 @@ impl LspMuxClient {
         Ok(())
     }
 
-    /// Whether the client can still send requests: it was not shut down or revoked, and the server
-    /// has not closed the connection.
+    /// Whether the client can still send requests: it was not shut down or revoked, the server has
+    /// not closed the connection, and no message was interrupted.
     pub(crate) fn is_usable(&self) -> bool {
-        self.check_ready_for_io().is_ok() && self.check_latched_fault().is_ok()
-    }
-
-    fn check_latched_fault(&self) -> Result<(), LspError> {
-        match self.state.latched_fault.get() {
-            Some(fault) => Err(fault.to_error()),
-            None => Ok(()),
-        }
+        self.check_ready_for_io().is_ok() && self.connection.is_open()
     }
 
     /// Send a JSON-RPC 2.0 notification (`no id`) to the language server.
     pub async fn send_notification(&self, method: &str, params: Value) -> Result<(), LspError> {
         self.check_ready_for_io()?;
-        self.check_latched_fault()?;
-
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-
-        let max_frame = self.config.max_frame_bytes;
-        let timeout = self.config.request_timeout;
-        let mut writer_guard = self.writer.lock().await;
-        let Some(ref mut writer) = *writer_guard else {
-            return Err(LspError::TransportClosed(
-                "LSP stdin pipe is closed".to_owned(),
-            ));
-        };
-
-        tokio::time::timeout(timeout, write_lsp_frame(writer, &msg, max_frame))
+        self.connection
+            .notify(method, params, self.config.request_timeout)
             .await
-            .map_err(|_| LspError::Timeout {
-                method: method.to_owned(),
-                timeout_ms: timeout_millis(timeout),
-            })??;
-        Ok(())
     }
 
     /// Send a JSON-RPC 2.0 request with a unique monotonic `id` and await its correlated response
     /// subject to `config.request_timeout`.
     pub async fn send_request(&self, method: &str, params: Value) -> Result<Value, LspError> {
         self.check_ready_for_io()?;
-        self.check_latched_fault()?;
-
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.state.pending.lock().await.insert(id, tx);
-
-        // Re-check latched fault after inserting into `pending` to avoid any race with reader exit.
-        if let Err(error) = self.check_latched_fault() {
-            self.state.pending.lock().await.remove(&id);
-            return Err(error);
-        }
-
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-
-        let max_frame = self.config.max_frame_bytes;
-        let timeout = self.config.request_timeout;
-
-        let write_res = {
-            let mut writer_guard = self.writer.lock().await;
-            match *writer_guard {
-                Some(ref mut writer) => {
-                    tokio::time::timeout(timeout, write_lsp_frame(writer, &msg, max_frame)).await
-                }
-                None => Ok(Err(LspError::TransportClosed(
-                    "LSP stdin pipe is closed".to_owned(),
-                ))),
-            }
-        };
-
-        match write_res {
-            Err(_) => {
-                self.state.pending.lock().await.remove(&id);
-                return Err(LspError::Timeout {
-                    method: method.to_owned(),
-                    timeout_ms: timeout_millis(timeout),
-                });
-            }
-            Ok(Err(err)) => {
-                self.state.pending.lock().await.remove(&id);
-                return Err(err);
-            }
-            Ok(Ok(())) => {}
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => {
-                self.check_latched_fault()?;
-                Err(LspError::TransportClosed(format!(
-                    "LSP server closed while awaiting `{method}` response"
-                )))
-            }
-            Err(_) => {
-                self.state.pending.lock().await.remove(&id);
-                Err(LspError::Timeout {
-                    method: method.to_owned(),
-                    timeout_ms: timeout_millis(timeout),
-                })
-            }
-        }
+        self.connection
+            .request(method, params, self.config.request_timeout)
+            .await
     }
 
     // =========================================================================
@@ -607,7 +450,7 @@ impl LspMuxClient {
     ///     and terminate the entire supervised process tree (`kill_tree`).
     ///
     /// A server that was revoked or has closed the connection gets no request, because nothing
-    /// would answer it.
+    /// would answer it. Requests that still wait for an answer fail.
     pub async fn shutdown(&self) -> Result<(), LspError> {
         let can_answer = self.is_usable();
         if !self.shut_down.swap(true, Ordering::SeqCst) && can_answer {
@@ -616,72 +459,60 @@ impl LspMuxClient {
                 clippy::let_underscore_must_use,
                 reason = "best-effort graceful shutdown; the process tree is killed afterwards regardless"
             )]
-            let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = oneshot::channel();
-                self.state.pending.lock().await.insert(id, tx);
-                // The reader may have ended since the check above, and then answers nothing.
-                if self.check_latched_fault().is_err() {
-                    return;
-                }
-                let shutdown_req = json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "method": "shutdown",
-                    "params": Value::Null,
-                });
-                if let Some(ref mut writer) = *self.writer.lock().await {
-                    let _ =
-                        write_lsp_frame(writer, &shutdown_req, self.config.max_frame_bytes).await;
-                }
-                let _ = rx.await;
-                let exit_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "exit",
-                    "params": Value::Null,
-                });
-                if let Some(ref mut writer) = *self.writer.lock().await {
-                    let _ = write_lsp_frame(writer, &exit_notif, self.config.max_frame_bytes).await;
-                }
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+                self.connection
+                    .request("shutdown", Value::Null, SHUTDOWN_TIMEOUT)
+                    .await?;
+                self.connection
+                    .notify("exit", Value::Null, SHUTDOWN_TIMEOUT)
+                    .await
             })
             .await;
         }
 
-        // Close stdin pipe.
-        let _ = self.writer.lock().await.take();
-
-        // Hard-terminate the entire supervised child process tree.
-        self.kill_process_tree().await?;
-
-        if let Some(handle) = self.reader_task.lock().await.take() {
-            handle.abort();
-        }
-        Ok(())
+        self.connection_task.abort();
+        let killed = self.kill_process_tree().await;
+        // Only now, because a write that the server did not read ends when the server does.
+        self.connection.end(ConnectionFault::Closed(
+            "the language server was shut down".to_owned(),
+        ));
+        self.connection.close_writer().await;
+        killed
     }
 
     /// Terminate the underlying language server process tree immediately.
+    ///
+    /// The lock of the slot is held until the server is gone, so that a revocation at the same time
+    /// does not report the end too early. If the kill fails, the child stays in the slot, and a
+    /// revocation or the drop of this client tries again.
     pub async fn kill_process_tree(&self) -> Result<(), LspError> {
         match &self.process {
             SupervisedProcess::Confined(slot) => {
-                if let Some(mut child) = slot.lock().await.take() {
-                    child.kill_tree().await.map_err(|error| {
-                        LspError::Io(format!("ConfinedChild::kill_tree failed: {error}"))
-                    })?;
+                let mut guard = slot.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    child.kill_tree().await.map_err(kill_error)?;
+                    *guard = None;
                 }
             }
             SupervisedProcess::CleanEnv(slot) => {
-                if let Some(mut server) = slot.lock().await.take() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort kill; the server may already have exited"
-                    )]
-                    let _ = server.kill().await;
+                let mut guard = slot.lock().await;
+                if let Some(tree) = guard.as_mut() {
+                    tree.kill().await.map_err(kill_error)?;
+                    *guard = None;
                 }
             }
             SupervisedProcess::ExternalStreams => {}
         }
         Ok(())
     }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "signature that `map_err` needs"
+)]
+fn kill_error(error: io::Error) -> LspError {
+    LspError::Io(format!("failed to kill the language server: {error}"))
 }
 
 impl Drop for LspMuxClient {
@@ -700,148 +531,6 @@ impl Drop for LspMuxClient {
             }
             SupervisedProcess::ExternalStreams => {}
         }
-        if let Ok(mut guard) = self.reader_task.try_lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
-        }
+        self.connection_task.abort();
     }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "request timeouts are far below u64::MAX milliseconds"
-)]
-const fn timeout_millis(timeout: Duration) -> u64 {
-    timeout.as_millis() as u64
-}
-
-async fn run_reader_loop<R>(
-    reader: R,
-    writer: Arc<Mutex<Option<BoxAsyncWrite>>>,
-    state: Arc<SharedMuxState>,
-    max_header_bytes: usize,
-    max_frame_bytes: usize,
-) where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let mut buf_reader = BufReader::new(reader);
-    let fault = loop {
-        match read_lsp_frame(&mut buf_reader, max_header_bytes, max_frame_bytes).await {
-            Ok(Some(msg)) => {
-                let has_id = msg.get("id").is_some_and(|id| !id.is_null());
-                let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
-
-                match (has_id, method) {
-                    // Server -> Client request: respond with `result: null` so server never deadlocks.
-                    (true, Some(_server_method)) => {
-                        let req_id = msg.get("id").cloned();
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": Value::Null,
-                        });
-                        if let Some(ref mut sink) = *writer.lock().await {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort reply; a broken transport surfaces through the reader"
-                            )]
-                            let _ = write_lsp_frame(sink, &reply, max_frame_bytes).await;
-                        }
-                    }
-
-                    // Server -> Client response to a pending client request.
-                    (true, None) => {
-                        if let Some(id_num) = msg.get("id").and_then(parse_jsonrpc_u64_id) {
-                            if let Some(tx) = state.pending.lock().await.remove(&id_num) {
-                                let outcome = extract_jsonrpc_outcome(&msg);
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the requester may have timed out and dropped the receiver"
-                                )]
-                                let _ = tx.send(outcome);
-                            }
-                        }
-                    }
-
-                    // Server -> Client notification.
-                    (false, Some(notif_method)) => {
-                        if notif_method == "textDocument/publishDiagnostics" {
-                            if let Some(params_val) = msg.get("params").cloned() {
-                                if let Ok(params) =
-                                    serde_json::from_value::<PublishDiagnosticsParams>(params_val)
-                                {
-                                    if let Ok(contained) =
-                                        state.workspace.resolve_contained(&params.uri)
-                                    {
-                                        state.ledger.lock().await.record(
-                                            contained.uri,
-                                            contained.relative_path,
-                                            params.version,
-                                            params.diagnostics,
-                                        );
-                                        state.diagnostics_notify.notify_waiters();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    (false, None) => {}
-                }
-            }
-            Ok(None) => {
-                break LatchedTransportFault::Closed("LSP server closed stdout (EOF)".to_owned());
-            }
-            Err(err) => {
-                break LatchedTransportFault::from_lsp_error(&err);
-            }
-        }
-    };
-
-    let fault = state.latched_fault.get_or_init(|| fault);
-    let drained: Vec<_> = state
-        .pending
-        .lock()
-        .await
-        .drain()
-        .map(|(_, tx)| tx)
-        .collect();
-    for tx in drained {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the requester may have timed out and dropped the receiver"
-        )]
-        let _ = tx.send(Err(fault.to_error()));
-    }
-    state.diagnostics_notify.notify_waiters();
-}
-
-fn parse_jsonrpc_u64_id(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
-}
-
-fn extract_jsonrpc_outcome(msg: &Value) -> Result<Value, LspError> {
-    if let Some(err_obj) = msg.get("error") {
-        if !err_obj.is_null() {
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or(-32603);
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown LSP JSON-RPC error")
-                .to_owned();
-            let data = err_obj.get("data").cloned();
-            return Err(LspError::ServerRpc {
-                code,
-                message,
-                data,
-            });
-        }
-    }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }

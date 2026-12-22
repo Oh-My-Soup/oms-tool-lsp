@@ -40,8 +40,16 @@ where
     W: AsyncWrite + Unpin,
 {
     let frame = encode_lsp_frame(message, max_frame_bytes)?;
+    write_encoded_frame(writer, &frame).await
+}
+
+/// Write and flush a frame from [`encode_lsp_frame`].
+pub(crate) async fn write_encoded_frame<W>(writer: &mut W, frame: &[u8]) -> Result<(), LspError>
+where
+    W: AsyncWrite + Unpin,
+{
     writer
-        .write_all(&frame)
+        .write_all(frame)
         .await
         .map_err(|error| LspError::Io(format!("failed writing LSP frame: {error}")))?;
     writer

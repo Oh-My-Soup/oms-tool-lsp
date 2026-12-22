@@ -174,7 +174,7 @@ impl LspMuxClient {
     ) -> Result<Vec<CodeActionProposal>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
         let file_diags = {
-            let ledger = self.state.ledger.lock().await;
+            let ledger = self.connection.ledger.lock().await;
             ledger
                 .get(&contained.uri)
                 .map_or_default(|snapshot| snapshot.diagnostics.clone())

@@ -20,32 +20,35 @@ impl LspMuxClient {
         timeout: Duration,
     ) -> Result<Option<FileDiagnosticsSnapshot>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.state.diagnostics_notify.notified();
-            {
-                let ledger = self.state.ledger.lock().await;
-                if let Some(snap) = ledger.get(&contained.uri) {
-                    let version_ok = match (min_version, snap.version) {
-                        (Some(min_v), Some(actual_v)) => actual_v >= min_v,
+        let recorded = async {
+            loop {
+                let changed = self.connection.changed.notified();
+                let snapshot = self
+                    .connection
+                    .ledger
+                    .lock()
+                    .await
+                    .get(&contained.uri)
+                    .cloned();
+                if let Some(snapshot) = snapshot {
+                    let is_current = match (min_version, snapshot.version) {
+                        (Some(wanted), Some(actual)) => actual >= wanted,
                         _ => true,
                     };
-                    if version_ok {
-                        return Ok(Some(snap.clone()));
+                    if is_current {
+                        return Ok(Some(snapshot));
                     }
                 }
+                self.connection.check_open()?;
+                changed.await;
             }
-            self.check_latched_fault()?;
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                let ledger = self.state.ledger.lock().await;
-                return Ok(ledger.get(&contained.uri).cloned());
+        };
+        match tokio::time::timeout(timeout, recorded).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                let ledger = self.connection.ledger.lock().await;
+                Ok(ledger.get(&contained.uri).cloned())
             }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "both a notification and an elapsed deadline re-check the ledger"
-            )]
-            let _ = tokio::time::timeout(deadline - now, notified).await;
         }
     }
 
@@ -84,7 +87,7 @@ impl LspMuxClient {
                                 .await
                                 .get(&contained.uri)
                                 .map(|document| document.version);
-                            let snap = self.state.ledger.lock().await.record(
+                            let snap = self.connection.ledger.lock().await.record(
                                 contained.uri.clone(),
                                 contained.relative_path.clone(),
                                 doc_ver,
@@ -107,7 +110,7 @@ impl LspMuxClient {
                     .await?;
             }
 
-            let ledger = self.state.ledger.lock().await;
+            let ledger = self.connection.ledger.lock().await;
             let snap = ledger
                 .get(&contained.uri)
                 .cloned()
@@ -125,7 +128,7 @@ impl LspMuxClient {
                 });
             Ok(vec![snap])
         } else {
-            let ledger = self.state.ledger.lock().await;
+            let ledger = self.connection.ledger.lock().await;
             Ok(ledger.all_snapshots())
         }
     }
