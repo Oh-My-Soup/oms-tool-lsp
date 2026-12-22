@@ -150,12 +150,7 @@ pub(super) async fn run_operation(
                 locations
                     .iter()
                     .map(|location| {
-                        format!(
-                            "{}:{}:{}",
-                            location.uri,
-                            location.range.start.line + 1,
-                            location.range.start.character + 1
-                        )
+                        format!("{}:{}", location.uri, location.range.start.one_based())
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -182,12 +177,7 @@ pub(super) async fn run_operation(
                 locations
                     .iter()
                     .map(|location| {
-                        format!(
-                            "{}:{}:{}",
-                            location.uri,
-                            location.range.start.line + 1,
-                            location.range.start.character + 1
-                        )
+                        format!("{}:{}", location.uri, location.range.start.one_based())
                     })
                     .collect::<Vec<_>>()
                     .join("\n")

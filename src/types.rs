@@ -7,11 +7,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::{error::LspError, uri::WorkspaceRoot};
 
-/// 0-based UTF-16/UTF-8 line & character offset in a text document (LSP 3.17 `Position`).
+/// 0-based line and character offset in a text document (LSP 3.17 `Position`). The offset counts
+/// UTF-16 code units, because the client asks for no other encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
+}
+
+impl Position {
+    /// `line:column` as editors show it, both counted from 1. Servers use the largest number for the
+    /// end of a line or file.
+    pub(crate) fn one_based(self) -> String {
+        format!(
+            "{}:{}",
+            self.line.saturating_add(1),
+            self.character.saturating_add(1)
+        )
+    }
 }
 
 /// Half-open `[start, end)` document range (LSP 3.17 `Range`).
@@ -112,11 +125,8 @@ impl Diagnostic {
     pub fn format_line(&self, display_path: &str) -> String {
         let sev = self.severity.unwrap_or(DiagnosticSeverity::Error).as_str();
         format!(
-            "{}:{}:{} [{}] {}",
-            display_path,
-            self.range.start.line + 1,
-            self.range.start.character + 1,
-            sev,
+            "{display_path}:{} [{sev}] {}",
+            self.range.start.one_based(),
             self.message
         )
     }
@@ -567,15 +577,11 @@ pub fn sort_and_validate_text_edits(edits: Vec<TextEdit>) -> Result<Vec<TextEdit
     for (later, earlier) in unique.iter().zip(unique.iter().skip(1)) {
         if earlier.range.end > later.range.start {
             return Err(LspError::InvalidWorkspaceEdit(format!(
-                "overlapping LSP edits: {}:{}..{}:{} conflicts with {}:{}..{}:{}",
-                earlier.range.start.line + 1,
-                earlier.range.start.character + 1,
-                earlier.range.end.line + 1,
-                earlier.range.end.character + 1,
-                later.range.start.line + 1,
-                later.range.start.character + 1,
-                later.range.end.line + 1,
-                later.range.end.character + 1,
+                "overlapping LSP edits: {}..{} conflicts with {}..{}",
+                earlier.range.start.one_based(),
+                earlier.range.end.one_based(),
+                later.range.start.one_based(),
+                later.range.end.one_based(),
             )));
         }
     }

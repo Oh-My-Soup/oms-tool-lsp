@@ -5,8 +5,9 @@
 use std::time::Duration;
 
 use oms_tool_lsp::{
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, LspClientConfig, LspError, LspMuxClient,
-    WorkspaceRoot, path_to_file_uri, read_lsp_frame, write_lsp_frame,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, Diagnostic, LspClientConfig, LspError,
+    LspMuxClient, Position, Range, WorkspaceRoot, path_to_file_uri, read_lsp_frame,
+    write_lsp_frame,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -260,4 +261,23 @@ async fn failed_diagnostics_are_not_reported_as_none() {
         );
         assert!(diagnostics.is_err(), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn the_largest_position_can_be_shown() {
+    let end = Position {
+        line: u32::MAX,
+        character: u32::MAX,
+    };
+    let diagnostic = Diagnostic {
+        range: Range { start: end, end },
+        severity: None,
+        code: None,
+        source: None,
+        message: "at the end".to_owned(),
+    };
+    assert_eq!(
+        diagnostic.format_line("a.rs"),
+        "a.rs:4294967295:4294967295 [error] at the end"
+    );
 }
