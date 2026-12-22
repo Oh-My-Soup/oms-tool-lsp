@@ -34,8 +34,8 @@ const MAX_QUEUED_REPLIES: usize = 64;
 /// Messages of calls that may wait to be written. Further calls wait until there is room.
 const MAX_QUEUED_MESSAGES: usize = 64;
 
-/// How long the server may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After that
-/// it counts as one that does not read its input. Many requests at once are no fault.
+/// How long the server may take to read one answer before the connection is closed. The reader
+/// separately allows [`MAX_QUEUED_REPLIES`] answers to wait so bursts are not a fault.
 const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
@@ -122,15 +122,15 @@ async fn write_messages(
     mut pipe: BoxAsyncWrite,
     mut messages: mpsc::Receiver<Outgoing>,
     mut replies: mpsc::Receiver<Vec<u8>>,
+    reply_timeout: Duration,
 ) -> Result<(), LspError> {
     loop {
         tokio::select! {
-            Some(frame) = replies.recv() => write_encoded_frame(&mut pipe, &frame).await?,
+            Some(frame) = replies.recv() => {
+                write_frame(&mut pipe, &frame, reply_timeout).await?;
+            }
             Some(message) = messages.recv() => {
-                let write = write_encoded_frame(&mut pipe, &message.frame);
-                tokio::time::timeout(message.timeout, write)
-                    .await
-                    .map_err(|_elapsed| pipe_closed())??;
+                write_frame(&mut pipe, &message.frame, message.timeout).await?;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "the call may have been cancelled, and then nobody waits for this"
@@ -140,6 +140,16 @@ async fn write_messages(
             else => return Ok(()),
         }
     }
+}
+
+async fn write_frame(
+    pipe: &mut BoxAsyncWrite,
+    frame: &[u8],
+    timeout: Duration,
+) -> Result<(), LspError> {
+    tokio::time::timeout(timeout, write_encoded_frame(pipe, frame))
+        .await
+        .map_err(|_elapsed| pipe_closed())?
 }
 
 fn pipe_closed() -> LspError {
@@ -301,7 +311,7 @@ impl Connection {
                 clippy::let_underscore_must_use,
                 reason = "the calls see the closed pipe, and the next one starts a new server"
             )]
-            let _ = write_messages(writer, messages, queued_replies).await;
+            let _ = write_messages(writer, messages, queued_replies, FULL_QUEUE_TIMEOUT).await;
         };
         tokio::join!(receive, write);
     }
@@ -446,4 +456,30 @@ fn extract_jsonrpc_outcome(msg: &Value) -> Result<Value, LspError> {
         }
     }
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn one_reply_closes_a_pipe_that_the_server_does_not_read() {
+        let (writer, _server) = duplex(1);
+        let (messages_tx, messages) = mpsc::channel::<Outgoing>(1);
+        let (replies_tx, replies) = mpsc::channel(1);
+        assert!(replies_tx.send(vec![b'x'; 64]).await.is_ok());
+        drop(messages_tx);
+        drop(replies_tx);
+
+        let error = write_messages(
+            Box::new(writer),
+            messages,
+            replies,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("the reply must not wait forever");
+        assert!(matches!(error, LspError::TransportClosed(_)), "{error:?}");
+    }
 }
