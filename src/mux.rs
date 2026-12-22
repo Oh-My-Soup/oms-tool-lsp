@@ -287,8 +287,13 @@ impl LspMuxClient {
     {
         let (connection, messages) = Connection::new(workspace.clone(), config.max_frame_bytes);
         let connection = Arc::new(connection);
-        let running =
-            Arc::clone(&connection).run(reader, config.max_header_bytes, writer, messages);
+        let running = Arc::clone(&connection).run(
+            reader,
+            config.max_header_bytes,
+            writer,
+            messages,
+            config.request_timeout,
+        );
         let connection_task = tokio::spawn(running).abort_handle();
 
         Self {

@@ -191,8 +191,6 @@ async fn a_message_is_sent_to_its_end_if_its_call_is_cancelled() {
 #[tokio::test]
 async fn nothing_is_sent_after_a_message_that_the_server_does_not_read() {
     let (mut server, client) = FakeServer::connect_with_timeout(16, Duration::from_millis(50));
-    let error = client.workspace_symbols("a").await;
-    assert!(matches!(&error, Err(LspError::Timeout { .. })), "{error:?}");
     timeout(DEADLINE, async {
         while !matches!(
             client.workspace_symbols("a").await,
@@ -202,6 +200,54 @@ async fn nothing_is_sent_after_a_message_that_the_server_does_not_read() {
     .await
     .expect("the pipe must be closed");
     assert_eq!(server.next_message().await, None);
+}
+
+#[tokio::test]
+async fn a_reply_that_the_server_does_not_read_ends_the_connection() {
+    let (mut server, client) = FakeServer::connect_with_timeout(16, Duration::from_millis(50));
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "client/registerCapability" });
+    server.send(request).await;
+    assert_connection_ends(&client).await;
+    assert_eq!(server.next_message().await, None, "only a part was written");
+}
+
+#[tokio::test]
+async fn a_server_that_closes_only_its_input_ends_the_connection() {
+    let (server, client) = FakeServer::connect_with_timeout(16, Duration::from_millis(50));
+    let FakeServer {
+        input,
+        output: _output,
+        workspace: _workspace,
+    } = server;
+    drop(input);
+    client.workspace_symbols("a").await.expect_err("no input");
+    assert_connection_ends(&client).await;
+}
+
+#[tokio::test]
+async fn the_input_of_a_server_is_closed_after_its_output() {
+    let (server, _client) = FakeServer::connect(16);
+    let FakeServer {
+        mut input, output, ..
+    } = server;
+    drop(output);
+    let rest = timeout(DEADLINE, input.fill_buf())
+        .await
+        .expect("the client must close the pipe");
+    assert_eq!(rest.expect("read"), b"");
+}
+
+/// Without a call that notices it.
+async fn assert_connection_ends(client: &LspMuxClient) {
+    client
+        .wait_for_diagnostics("a.rs", None, DEADLINE)
+        .await
+        .expect_err("the connection has ended");
+    let error = client.workspace_symbols("a").await;
+    assert!(
+        matches!(&error, Err(LspError::TransportClosed(_))),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
