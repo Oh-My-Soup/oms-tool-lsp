@@ -25,9 +25,10 @@ use oms_sdk::{
     ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_lsp::{
-    DEFAULT_MAX_FRAME_BYTES, DocumentSymbolsResult, LSP_TOOL_ID, LspClientConfig, LspError,
-    LspMuxClient, LspServerPrincipal, LspTool, LspToolConfig, MODULE_ID, Position,
-    ProposedFileOperation, Range, admit_lsp_capabilities, module_manifest_toml,
+    DEFAULT_MAX_FRAME_BYTES, DocumentSymbolsResult, LSP_TOOL_ID, LanguageServer, LspClientConfig,
+    LspError, LspExecutionMode, LspMuxClient, LspServerPrincipal, LspTool, LspToolConfig,
+    MODULE_ID, Position, ProposedFileOperation, Range, admit_lsp_capabilities,
+    module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -44,6 +45,7 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in lsp test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     }
 }
 
@@ -1166,4 +1168,229 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
 
     let _ = mock_server_task.await;
     client.shutdown().await.expect("shutdown");
+}
+
+/// Run `initialize` on a server that writes a file and exits. Returns whether the file exists.
+async fn server_can_write_file(mode: Option<LspExecutionMode>) -> bool {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker = tmp.path().join("written-by-server");
+    let mut config = LspToolConfig::new(tmp.path()).with_server_command(
+        "/bin/sh",
+        ["-c".to_owned(), format!("echo x > '{}'", marker.display())],
+    );
+    if let Some(mode) = mode {
+        config = config.with_execution_mode(mode);
+    }
+    LspTool::new(config)
+        .execute(
+            make_invocation(1, serde_json::json!({ "op": "initialize" }), Vec::new()),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("the server exits without answering");
+    marker.exists()
+}
+
+#[tokio::test]
+async fn servers_are_confined_unless_the_caller_chooses_otherwise() {
+    assert!(!server_can_write_file(None).await);
+    assert!(server_can_write_file(Some(LspExecutionMode::CleanEnvProcess)).await);
+}
+
+/// Run a call the way the runtime does: with exactly the capabilities it asks for.
+async fn call_with_own_capabilities(
+    tool: &LspTool,
+    args: serde_json::Value,
+) -> Result<oms_contracts::ToolOutput, SdkError> {
+    let granted = tool.invocation_capabilities(&args)?;
+    tool.execute(make_invocation(1, args, granted), make_ctx(1))
+        .await
+}
+
+fn named_subpaths(capabilities: &[CapabilitySpec]) -> Vec<&str> {
+    capabilities
+        .iter()
+        .filter_map(|capability| match capability {
+            CapabilitySpec::FsRead { subpath, .. } => subpath
+                .as_ref()
+                .map(oms_contracts::RelativeResourcePath::as_str),
+            _ => None,
+        })
+        .collect()
+}
+
+fn starts_a_process(capabilities: &[CapabilitySpec]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| matches!(capability, CapabilitySpec::ProcessSpawn { .. }))
+}
+
+#[tokio::test]
+async fn a_call_asks_for_its_file_and_for_a_process_only_until_the_server_runs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("a.rs"), "pub fn safe_fn() {}\n").expect("write");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+    );
+    let workspace = tmp.path().display();
+    for args in [
+        serde_json::json!({ "op": "hover", "file": "./src//a.rs", "line": 0 }),
+        serde_json::json!({ "op": "hover", "file": format!("{workspace}/src/a.rs"), "line": 0 }),
+        serde_json::json!({ "op": "hover", "uri": format!("file://{workspace}/%73rc/a.rs"), "line": 0 }),
+    ] {
+        let capabilities = tool.invocation_capabilities(&args).expect("capabilities");
+        assert_eq!(named_subpaths(&capabilities), ["src/a.rs"], "{args}");
+        assert!(starts_a_process(&capabilities));
+    }
+    for file in ["../a.rs", "/etc/passwd", "file:///etc/passwd"] {
+        let args = serde_json::json!({ "op": "hover", "file": file, "line": 0 });
+        assert!(tool.invocation_capabilities(&args).is_err(), "{file}");
+    }
+
+    let open = serde_json::json!({ "op": "did_open", "file": "a.rs", "text": "" });
+    call_with_own_capabilities(&tool, open.clone())
+        .await
+        .expect("open");
+    let later = tool.invocation_capabilities(&open).expect("capabilities");
+    assert!(!starts_a_process(&later));
+    call_with_own_capabilities(
+        &tool,
+        serde_json::json!({ "op": "diagnostics", "file": "a.rs" }),
+    )
+    .await
+    .expect("a running server answers without another process grant");
+    call_with_own_capabilities(&tool, serde_json::json!({ "op": "shutdown" }))
+        .await
+        .expect("shutdown");
+    assert!(starts_a_process(
+        &tool.invocation_capabilities(&open).expect("capabilities")
+    ));
+}
+
+#[tokio::test]
+async fn each_language_gets_its_own_server() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = |languages: &[&str], program: PathBuf, execution_mode| LanguageServer {
+        program,
+        args: Vec::new(),
+        languages: languages.iter().map(|&name| name.to_owned()).collect(),
+        execution_mode,
+        env: None,
+    };
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_language_server(server(
+                &["rust"],
+                mock_lsp_server_bin(),
+                LspExecutionMode::OsConfined,
+            ))
+            .with_language_server(server(
+                &["ex"],
+                PathBuf::from("/nonexistent/other-server"),
+                LspExecutionMode::CleanEnvProcess,
+            )),
+    );
+    let open = |file: &str| serde_json::json!({ "op": "did_open", "file": file, "text": "" });
+
+    call_with_own_capabilities(&tool, open("a.rs"))
+        .await
+        .expect("the first server");
+    // The server for `rust` runs, but this file has another one. It gets the network and all files.
+    let capabilities = tool
+        .invocation_capabilities(&open("b.ex"))
+        .expect("capabilities");
+    assert!(capabilities.iter().any(|capability| matches!(
+        capability,
+        CapabilitySpec::ProcessSpawn {
+            allow_network: true,
+            ..
+        }
+    )));
+    assert!(capabilities.iter().any(|capability| matches!(
+        capability,
+        CapabilitySpec::FsWrite { root_handle, .. }
+            if root_handle.as_str() == oms_contracts::HOST_FILESYSTEM_HANDLE
+    )));
+    call_with_own_capabilities(&tool, open("b.ex"))
+        .await
+        .expect_err("the second server does not exist");
+
+    for (args, expected) in [
+        (
+            open("c.py"),
+            "no language server is configured for `python`",
+        ),
+        (
+            serde_json::json!({ "op": "workspace_symbols", "query": "x" }),
+            "pass `language_id`",
+        ),
+    ] {
+        let error = tool.invocation_capabilities(&args).expect_err("no server");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn revoking_a_session_kills_its_server_in_both_modes() {
+    for mode in [
+        LspExecutionMode::OsConfined,
+        LspExecutionMode::CleanEnvProcess,
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tool = LspTool::new(
+            LspToolConfig::new(tmp.path())
+                .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+                .with_execution_mode(mode),
+        );
+        let run = |call_id: u64, op: &str| {
+            tool.execute(
+                make_invocation(call_id, serde_json::json!({ "op": op }), Vec::new()),
+                make_ctx(call_id),
+            )
+        };
+        run(1, "initialize").await.expect("initialize");
+
+        let killed = tool
+            .revoke_session(SessionId::initial())
+            .await
+            .expect("revoke");
+        assert_eq!(killed.len(), 1, "{mode:?}: the server must be killed");
+
+        // `shutdown` must not clear the way for a new server.
+        for (call_id, op) in [(2, "initialize"), (3, "shutdown"), (4, "initialize")] {
+            let denied = run(call_id, op)
+                .await
+                .expect_err("a revoked session must stay without a server");
+            assert!(
+                matches!(&denied, SdkError::CapabilityDenied(reason) if reason.contains("revoked")),
+                "{mode:?} `{op}`: got {denied:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn executable_paths_need_the_read_capability() {
+    let scope = ResourceScope::Single(91);
+    let auth_domain = AuthorizationDomain::new("lsp-exec-policy").unwrap();
+    let policy = ConfinementPolicy::new(mock_lsp_server_bin(), auth_domain.as_str())
+        .with_executable_paths([PathBuf::from("/usr/bin")]);
+    let mut principal = LspServerPrincipal::attenuate_for_workspace(
+        "exec-lsp",
+        SessionId::new(91),
+        auth_domain,
+        full_parent_lsp_caps(scope),
+        scope,
+    )
+    .unwrap();
+    principal
+        .validate_confinement_policy(&policy)
+        .expect("a principal with fs_read may get executable paths");
+
+    principal.granted_caps.flags.fs_read = false;
+    let err = principal
+        .validate_confinement_policy(&policy)
+        .expect_err("executable paths can be read, so they need fs_read");
+    assert!(matches!(&err, LspError::InvalidPolicy { reason, .. } if reason.contains("fs_read")));
 }

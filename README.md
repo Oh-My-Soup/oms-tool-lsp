@@ -10,7 +10,17 @@ oms-next module enable lsp --apply
 
 The tool is named `lsp`. Its `op` argument takes `initialize`, `did_open`, `did_change`, `diagnostics`, `hover`, `definition`, `references`, `document_symbols`, `workspace_symbols`, `code_action`, `rename` or `shutdown`.
 
-You need to install a language server. None is bundled. The standalone `oms-tool-lsp` binary takes its path in `--server-bin`, with one `--server-arg` per argument. `oms-next` cannot use it yet: it has no setting for the server path, and it denies every `lsp` call when the module is enabled with the command above.
+You need to install a language server. None is bundled. The standalone `oms-tool-lsp` binary takes its path in `--server-bin`, with one `--server-arg` per argument.
+
+In `oms-next`, list your servers in the [config](https://github.com/Oh-My-Soup/oms-next/blob/main/docs/cli.md#language-servers-and-debug-adapters). The file extension or `language_id` chooses the server. Only the call that starts a server needs approval to run a program. Each call names its file, relative to the workspace.
+
+## Sandbox
+
+The language server runs in the Linux sandbox by default. There it can read the workspace and the system libraries. It has no network, cannot write files or start other processes, and is limited to 512 MiB of address space. If the system cannot set up the sandbox, the server is not started and the call returns an error.
+
+Many servers need more than that. `rust-analyzer`, for example, starts `cargo`. To run such a server without the sandbox, pass `--unconfined` to the standalone binary, or set `LspExecutionMode::CleanEnvProcess` in `LspToolConfig`. The server then has your full access to files and network. The tool description says so.
+
+In both cases the server belongs to one session. `LspTool::revoke_session` kills it with its child processes and refuses later calls of that session.
 
 ## Permissions
 

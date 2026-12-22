@@ -6,7 +6,10 @@
 //! - `#![forbid(unsafe_code)]`
 //! - Pre-allocation `Content-Length` cap (`DEFAULT_MAX_FRAME_BYTES` = 16 MiB) preventing OOM.
 //! - Transitive capability attenuation via [`oms_kernel::delegate_capabilities`] (`LspServerPrincipal`)
-//!   with sanitized child environment and whole-tree termination (`ConfinedChild::kill_tree`).
+//!   with sanitized child environment and termination of the whole process group on shutdown and on
+//!   revocation ([`LspTool::revoke_session`]).
+//! - Servers run in the OS sandbox unless [`LspExecutionMode::CleanEnvProcess`] is chosen. If the
+//!   system cannot confine a server, it is not started.
 //! - Strict lexical + canonical `file://` URI containment rejecting `..`, non-`file://` schemes,
 //!   outside-workspace targets (`file:///etc/passwd`, `~/.bashrc`), and protected `.git/` edits.
 //! - `rename` and `code_action` return validated immutable [`WorkspaceEditProposal`]s and never
@@ -41,7 +44,7 @@ use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
-pub use tool::{LSP_TOOL_ID, LspExecutionMode, LspTool, LspToolConfig};
+pub use tool::{LSP_TOOL_ID, LanguageServer, LspExecutionMode, LspTool, LspToolConfig};
 pub use types::{
     CodeActionProposal, Diagnostic, DiagnosticSeverity, DiagnosticsLedger, DocumentSymbol,
     FileDiagnosticsSnapshot, HoverInfo, Location, LocationLink, Position, ProposedFileOperation,

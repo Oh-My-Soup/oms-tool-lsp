@@ -5,7 +5,7 @@
 
 use std::process::ExitStatus;
 
-use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked};
+use oms_confinement::{ChildSlot, ConfinementPolicy, GroupSlot, RevocableChildren, Revoked};
 use oms_contracts::{AuthorizationDomain, CapabilitySpec, SessionId};
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
@@ -132,8 +132,8 @@ pub fn capability_set_from_specs(
 /// Authority principal representing one language server subprocess bound to a parent session.
 ///
 /// Enforces RFC-0001 §4.3 transitive capability attenuation (`granted_caps ⊆ parent_caps`)
-/// via [`oms_kernel::delegate_capabilities`] and immediate whole-group termination
-/// (`ConfinedChild::kill_tree`) upon shutdown or parent revocation.
+/// via [`oms_kernel::delegate_capabilities`] and immediate termination of the whole process group
+/// upon shutdown or parent revocation, whether the server runs confined or not.
 #[derive(Debug)]
 pub struct LspServerPrincipal {
     pub server_id: String,
@@ -269,10 +269,12 @@ impl LspServerPrincipal {
                     .to_owned(),
             });
         }
-        if !policy.read_only_paths.is_empty() && !self.granted_caps.flags.fs_read {
+        let grants_read =
+            !(policy.read_only_paths.is_empty() && policy.executable_paths.is_empty());
+        if grants_read && !self.granted_caps.flags.fs_read {
             return Err(LspError::InvalidPolicy {
                 server_id: self.server_id.clone(),
-                reason: "confinement policy grants read_only_paths without granted fs_read"
+                reason: "confinement policy grants read_only_paths or executable_paths without granted fs_read"
                     .to_owned(),
             });
         }
@@ -284,13 +286,25 @@ impl LspServerPrincipal {
         self.children
             .attach(child_slot)
             .await
-            .map_err(|Revoked| LspError::Revoked {
-                server_id: self.server_id.clone(),
-                session_id: self.session_id,
-            })
+            .map_err(|Revoked| self.revoked_error())
     }
 
-    /// Revoke parent authority and immediately terminate all attached confined LSP server process trees.
+    /// Attach an unconfined child so [`Self::revoke_parent`] immediately kills its process group.
+    pub async fn attach_unconfined_child(&self, group_slot: GroupSlot) -> Result<(), LspError> {
+        self.children
+            .attach_group(group_slot)
+            .await
+            .map_err(|Revoked| self.revoked_error())
+    }
+
+    fn revoked_error(&self) -> LspError {
+        LspError::Revoked {
+            server_id: self.server_id.clone(),
+            session_id: self.session_id,
+        }
+    }
+
+    /// Revoke parent authority and immediately terminate all attached LSP server process trees.
     ///
     /// Every child is tried. If any kill fails, the first error is returned and the children
     /// that failed stay attached, so calling this again retries them.

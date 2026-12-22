@@ -20,7 +20,7 @@ struct CliOptions {
     server_args: Vec<String>,
     timeout_ms: Option<u64>,
     max_frame_bytes: Option<usize>,
-    confined: bool,
+    execution_mode: LspExecutionMode,
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
@@ -35,6 +35,7 @@ where
     let mut timeout_ms: Option<u64> = None;
     let mut max_frame_bytes: Option<usize> = None;
     let mut confined = false;
+    let mut unconfined = false;
 
     while let Some(arg) = iter.next() {
         if arg == "--handshake" {
@@ -94,10 +95,17 @@ where
                     .map_err(|error| format!("invalid --max-frame-bytes `{val}`: {error}"))?,
             );
         } else if arg == "--confined" {
+            // The default. Still accepted, so that existing command lines keep working.
             confined = true;
+        } else if arg == "--unconfined" {
+            unconfined = true;
         } else {
             return Err(format!("unknown argument `{arg}`"));
         }
+    }
+
+    if confined && unconfined {
+        return Err("--confined and --unconfined cannot be used together".to_owned());
     }
 
     // Fallback gracefully to `/workspace` if current_dir is inaccessible under zero-FS Landlock.
@@ -111,7 +119,11 @@ where
         server_args,
         timeout_ms,
         max_frame_bytes,
-        confined,
+        execution_mode: if unconfined {
+            LspExecutionMode::CleanEnvProcess
+        } else {
+            LspExecutionMode::OsConfined
+        },
     })
 }
 
@@ -124,7 +136,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut config = LspToolConfig::new(opts.workspace_dir);
+    let mut config =
+        LspToolConfig::new(opts.workspace_dir).with_execution_mode(opts.execution_mode);
     if let Some(bin) = opts.server_bin {
         config = config.with_server_command(bin, opts.server_args);
     }
@@ -133,9 +146,6 @@ fn main() -> ExitCode {
     }
     if let Some(max_bytes) = opts.max_frame_bytes {
         config = config.with_max_frame_bytes(max_bytes);
-    }
-    if opts.confined {
-        config = config.with_execution_mode(LspExecutionMode::OsConfined);
     }
 
     run_stdio_server(

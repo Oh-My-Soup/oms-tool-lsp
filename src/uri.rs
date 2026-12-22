@@ -74,6 +74,34 @@ impl WorkspaceRoot {
         })
     }
 
+    /// Workspace-relative form of a file path or `file://` URI, without looking at the filesystem.
+    /// [`Self::resolve_contained`] still has to check it for symlinks.
+    ///
+    /// # Errors
+    ///
+    /// If the path uses `..` or lies outside the workspace.
+    pub fn relative_without_io(&self, raw_uri_or_path: &str) -> Result<String, LspError> {
+        let text =
+            check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
+        let path = match text.strip_prefix("file://") {
+            Some(rest) => parse_file_uri_body(text, rest)?,
+            None => normalize_without_parent(Path::new(text))
+                .map_err(|error| path_error(error, raw_uri_or_path))?,
+        };
+        if path.is_relative() {
+            return Ok(components_to_slash_string(&path));
+        }
+        let canonical_root = self.boundary.canonical_root();
+        path.strip_prefix(self.as_path())
+            .ok()
+            .or_else(|| path.strip_prefix(canonical_root.as_deref()?).ok())
+            .map(components_to_slash_string)
+            .ok_or_else(|| LspError::OutsideWorkspace {
+                target: raw_uri_or_path.to_owned(),
+                reason: "use a path relative to the workspace".to_owned(),
+            })
+    }
+
     /// Strictly validate a server-supplied target URI inside a `WorkspaceEdit`.
     ///
     /// Requires an explicit `file://` URI contained within `workspace_root`, forbids `..`,
@@ -368,6 +396,18 @@ pub fn infer_language_id(path: &Path) -> &'static str {
         "go" => "go",
         "c" | "h" => "c",
         "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "zig" => "zig",
+        "sh" | "bash" => "shellscript",
+        "html" => "html",
+        "css" => "css",
+        "yaml" | "yml" => "yaml",
         "toml" => "toml",
         "json" => "json",
         "md" => "markdown",

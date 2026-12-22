@@ -21,8 +21,8 @@ use std::{
 };
 
 use oms_confinement::{
-    ConfinedChild, ConfinementPolicy, ProcessGroupChild, StdioConfig, StdioMode, spawn_clean_env,
-    spawn_confined,
+    ChildSlot, ConfinementPolicy, GroupSlot, StdioConfig, StdioMode, spawn_clean_env,
+    spawn_confined_with_stdio,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -161,12 +161,18 @@ impl LatchedTransportFault {
     }
 }
 
+/// Nobody reads the error stream of the server. A pipe would fill up and block it.
+const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
+    stdin: StdioMode::Piped,
+    stdout: StdioMode::Piped,
+    stderr: StdioMode::Null,
+};
+
+/// The server process. The principal shares the slot to kill it on revocation. Dropping a child
+/// kills its process group.
 enum SupervisedProcess {
-    Confined(Arc<Mutex<Option<ConfinedChild>>>),
-    /// Dropping the child kills its process group.
-    CleanEnv {
-        child: Box<Mutex<Option<ProcessGroupChild>>>,
-    },
+    Confined(ChildSlot),
+    CleanEnv(GroupSlot),
     ExternalStreams,
 }
 
@@ -220,7 +226,7 @@ impl LspMuxClient {
         }
         principal.validate_confinement_policy(&policy)?;
 
-        let mut child = spawn_confined(&policy, args)?;
+        let mut child = spawn_confined_with_stdio(&policy, args, SERVER_STDIO)?;
         let pid = child.id();
         let stdin = child.take_stdin().ok_or_else(|| {
             LspError::TransportClosed("confined LSP server missing piped stdin".to_owned())
@@ -243,14 +249,10 @@ impl LspMuxClient {
         ))
     }
 
-    /// Spawn a language server subprocess in a dedicated process group (`setpgid(0, 0)`)
-    /// with a cleared, sanitized environment (`env_clear` + explicit allowlist) and
-    /// optional [`LspServerPrincipal`] capability attenuation check.
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "public async signature that callers await"
-    )]
+    /// Spawn an unconfined language server subprocess in a dedicated process group
+    /// (`setpgid(0, 0)`) with a cleared, sanitized environment (`env_clear` + explicit allowlist).
+    ///
+    /// Revoking `principal` kills the process group. Without a principal only this client can.
     pub async fn spawn_clean_env<I, S>(
         workspace_dir: impl AsRef<Path>,
         program: impl AsRef<Path>,
@@ -272,11 +274,7 @@ impl LspMuxClient {
             args,
             workspace.as_path().is_dir().then_some(workspace.as_path()),
             &config.allowed_env,
-            StdioConfig::Custom {
-                stdin: StdioMode::Piped,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Null,
-            },
+            SERVER_STDIO,
         )
         .map_err(|error| {
             LspError::Io(format!(
@@ -293,6 +291,13 @@ impl LspMuxClient {
             LspError::TransportClosed("spawned LSP server missing piped stdout".to_owned())
         })?;
 
+        let group_slot = Arc::new(Mutex::new(Some(child)));
+        if let Some(authority) = &principal {
+            authority
+                .attach_unconfined_child(Arc::clone(&group_slot))
+                .await?;
+        }
+
         Ok(Self::from_parts(
             workspace,
             principal,
@@ -300,9 +305,7 @@ impl LspMuxClient {
             Box::new(stdin),
             stdout,
             pid,
-            SupervisedProcess::CleanEnv {
-                child: Box::new(Mutex::new(Some(child))),
-            },
+            SupervisedProcess::CleanEnv(group_slot),
         ))
     }
 
@@ -1183,8 +1186,8 @@ impl LspMuxClient {
                     })?;
                 }
             }
-            SupervisedProcess::CleanEnv { child } => {
-                if let Some(mut server) = child.lock().await.take() {
+            SupervisedProcess::CleanEnv(slot) => {
+                if let Some(mut server) = slot.lock().await.take() {
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "best-effort kill; the server may already have exited"
@@ -1246,16 +1249,19 @@ impl LspMuxClient {
 
 impl Drop for LspMuxClient {
     fn drop(&mut self) {
-        if let SupervisedProcess::Confined(slot) = &self.process {
-            if let Ok(mut guard) = slot.try_lock() {
-                if let Some(child) = guard.as_mut() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort kill in Drop, which cannot report errors"
-                    )]
-                    let _ = child.start_kill_tree();
+        // The principal can outlive this client, so the child must leave the shared slot.
+        match &self.process {
+            SupervisedProcess::Confined(slot) => {
+                if let Ok(mut guard) = slot.try_lock() {
+                    drop(guard.take());
                 }
             }
+            SupervisedProcess::CleanEnv(slot) => {
+                if let Ok(mut guard) = slot.try_lock() {
+                    drop(guard.take());
+                }
+            }
+            SupervisedProcess::ExternalStreams => {}
         }
         if let Ok(mut guard) = self.reader_task.try_lock() {
             if let Some(handle) = guard.take() {

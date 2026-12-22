@@ -2,19 +2,25 @@
 //! with transitive capability attenuation, per-session server isolation, fail-closed
 //! workspace URI containment, and immutable [`crate::types::WorkspaceEditProposal`]s.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, ContentBlock, FsConstraints, MountMode,
-    ResourceHandleId, SchedulingClass, SessionId, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, ContentBlock, FsConstraints,
+    HOST_FILESYSTEM_HANDLE, MountMode, RelativeResourcePath, ResourceHandleId, SchedulingClass,
+    SessionId, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_kernel::{AuthorityLayers, CapabilitySet, ResourceScope};
+use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -26,6 +32,7 @@ use crate::{
     framing::DEFAULT_MAX_FRAME_BYTES,
     mux::{DEFAULT_LSP_REQUEST_TIMEOUT, DocumentSymbolsResult, LspClientConfig, LspMuxClient},
     types::{Position, Range},
+    uri::{WorkspaceRoot, infer_language_id},
 };
 
 /// Canonical tool identifier advertised by [`LspTool`].
@@ -34,12 +41,37 @@ pub const LSP_TOOL_ID: &str = "lsp";
 /// Execution backend mode for language server subprocesses spawned by [`LspTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LspExecutionMode {
-    /// Clean-environment process-group spawn (`env_clear` + sanitized allowlist + `setpgid(0, 0)`).
-    #[default]
+    /// Unconfined process in its own process group, with a clean environment. The server has the
+    /// full access of the user, so this must be an explicit choice.
     CleanEnvProcess,
-    /// Fail-closed Linux Landlock + seccomp-BPF confinement via `oms_confinement::spawn_confined`
-    /// with whole-tree `ConfinedChild::kill_tree` cleanup.
+    /// Linux Landlock + seccomp-BPF confinement with read access to the workspace, and without
+    /// network, file writes or subprocesses. If the system cannot confine the server, it is not
+    /// started.
+    #[default]
     OsConfined,
+}
+
+/// A language server and the files it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageServer {
+    /// Absolute path of the executable.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// LSP language IDs (`rust`, `typescript`) or file extensions. Empty for every language that no
+    /// other server names.
+    pub languages: Vec<String>,
+    pub execution_mode: LspExecutionMode,
+    /// Environment of the server. `None` for a minimal one without the user's `HOME` and `PATH`.
+    pub env: Option<Vec<(String, String)>>,
+}
+
+impl LanguageServer {
+    fn handles(&self, language: &str, extension: Option<&str>) -> bool {
+        self.languages.iter().any(|name| {
+            name.eq_ignore_ascii_case(language)
+                || extension.is_some_and(|extension| name.eq_ignore_ascii_case(extension))
+        })
+    }
 }
 
 /// Configuration for [`LspTool`].
@@ -51,6 +83,8 @@ pub struct LspToolConfig {
     pub server_program: Option<PathBuf>,
     /// Command-line arguments passed to the language server executable.
     pub server_args: Vec<String>,
+    /// Servers for certain languages. `server_program` is used for all others.
+    pub language_servers: Vec<LanguageServer>,
     /// Per-request JSON-RPC timeout.
     pub request_timeout: Duration,
     /// Maximum `Content-Length` frame size in bytes (checked pre-allocation).
@@ -76,9 +110,10 @@ impl LspToolConfig {
             workspace_dir: workspace_dir.into(),
             server_program: None,
             server_args: Vec::new(),
+            language_servers: Vec::new(),
             request_timeout: DEFAULT_LSP_REQUEST_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
-            execution_mode: LspExecutionMode::CleanEnvProcess,
+            execution_mode: LspExecutionMode::default(),
             workspace_scope: ResourceScope::Single(1),
             parent_capabilities: None,
             authority_layers: None,
@@ -97,6 +132,12 @@ impl LspToolConfig {
         self
     }
 
+    /// Add a server for certain languages.
+    pub fn with_language_server(mut self, server: LanguageServer) -> Self {
+        self.language_servers.push(server);
+        self
+    }
+
     /// Override per-request JSON-RPC timeout.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -109,7 +150,8 @@ impl LspToolConfig {
         self
     }
 
-    /// Set execution mode (`CleanEnvProcess` or `OsConfined`).
+    /// Set the execution mode of `server_program` (`OsConfined` by default, `CleanEnvProcess` to
+    /// start the server unconfined).
     pub fn with_execution_mode(mut self, mode: LspExecutionMode) -> Self {
         self.execution_mode = mode;
         self
@@ -194,8 +236,18 @@ struct LspToolInput {
 }
 
 impl LspToolInput {
+    fn parse(arguments: &Value) -> Result<Self, SdkError> {
+        Self::deserialize(arguments).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid LSP tool arguments: {error}"))
+        })
+    }
+
+    fn target(&self) -> Option<&str> {
+        self.uri.as_deref().or(self.file.as_deref())
+    }
+
     fn target_uri_or_file(&self, op_name: &str) -> Result<&str, LspError> {
-        self.uri.as_deref().or(self.file.as_deref()).ok_or_else(|| {
+        self.target().ok_or_else(|| {
             LspError::InvalidArgument(format!("LSP `{op_name}` requires `uri` or `file`"))
         })
     }
@@ -218,33 +270,134 @@ impl LspToolInput {
     }
 }
 
+/// The running language servers.
+#[derive(Default)]
+struct LspSessions {
+    /// By session and index in [`LspTool::servers`].
+    clients: BTreeMap<(SessionId, usize), Arc<LspMuxClient>>,
+    /// Sessions whose authority was revoked. They never get a server again.
+    revoked: BTreeSet<SessionId>,
+}
+
+impl LspSessions {
+    fn check_active(&self, session_id: SessionId) -> Result<(), LspError> {
+        if self.revoked.contains(&session_id) {
+            return Err(LspError::Revoked {
+                server_id: LSP_SERVER_PROGRAM_HANDLE.to_owned(),
+                session_id,
+            });
+        }
+        self.of_session(session_id)
+            .filter_map(|client| client.principal())
+            .try_for_each(|principal| principal.check_active())
+    }
+
+    fn of_session(&self, session_id: SessionId) -> impl Iterator<Item = &Arc<LspMuxClient>> {
+        self.clients
+            .range((session_id, 0)..=(session_id, usize::MAX))
+            .map(|(_, client)| client)
+    }
+}
+
+/// All servers of a configuration, the one for all other languages last.
+fn configured_servers(config: &LspToolConfig) -> Vec<LanguageServer> {
+    let mut servers = config.language_servers.clone();
+    if let Some(program) = &config.server_program {
+        servers.push(LanguageServer {
+            program: program.clone(),
+            args: config.server_args.clone(),
+            languages: Vec::new(),
+            execution_mode: config.execution_mode,
+            env: None,
+        });
+    }
+    servers
+}
+
 /// Slot 3 LSP 3.17 multiplexer tool (`oms_sdk::Tool`).
 pub struct LspTool {
     config: LspToolConfig,
-    sessions: Mutex<BTreeMap<SessionId, Arc<LspMuxClient>>>,
+    servers: Vec<LanguageServer>,
+    /// `None` if the configured directory is not a valid root.
+    root: Option<WorkspaceRoot>,
+    sessions: Mutex<LspSessions>,
 }
 
 impl LspTool {
     /// Construct a new [`LspTool`] with `config`.
     pub fn new(config: LspToolConfig) -> Self {
+        Self::with_sessions(config, LspSessions::default())
+    }
+
+    fn with_sessions(config: LspToolConfig, sessions: LspSessions) -> Self {
         Self {
+            servers: configured_servers(&config),
+            root: WorkspaceRoot::new(&config.workspace_dir).ok(),
             config,
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(sessions),
         }
     }
 
-    /// Construct an [`LspTool`] pre-seeded with an existing [`LspMuxClient`] for `session_id`.
+    /// Construct an [`LspTool`] pre-seeded with an existing [`LspMuxClient`] for `session_id`. It
+    /// takes the place of the first configured server.
     pub fn with_seeded_client(
         config: LspToolConfig,
         session_id: SessionId,
         client: Arc<LspMuxClient>,
     ) -> Self {
-        let mut map = BTreeMap::new();
-        map.insert(session_id, client);
-        Self {
+        Self::with_sessions(
             config,
-            sessions: Mutex::new(map),
-        }
+            LspSessions {
+                clients: BTreeMap::from([((session_id, 0), client)]),
+                revoked: BTreeSet::new(),
+            },
+        )
+    }
+
+    /// Index of the server for a call: the one that names the language of the call, or else one for
+    /// all languages.
+    fn select_server(&self, input: &LspToolInput) -> Result<usize, LspError> {
+        let target = input.target().map(Path::new);
+        let Some(language) = input
+            .language_id
+            .as_deref()
+            .or_else(|| target.map(infer_language_id))
+        else {
+            return if self.servers.len() <= 1 {
+                Ok(0)
+            } else {
+                Err(LspError::InvalidArgument(format!(
+                    "several language servers are configured: pass `language_id` ({})",
+                    self.language_names()
+                )))
+            };
+        };
+        let extension = target.and_then(|path| path.extension()?.to_str());
+        self.servers
+            .iter()
+            .position(|server| server.handles(language, extension))
+            .or_else(|| {
+                self.servers
+                    .iter()
+                    .position(|server| server.languages.is_empty())
+            })
+            // Without any server, starting one reports that.
+            .or_else(|| self.servers.is_empty().then_some(0))
+            .ok_or_else(|| {
+                LspError::InvalidArgument(format!(
+                    "no language server is configured for `{language}`, only for {}",
+                    self.language_names()
+                ))
+            })
+    }
+
+    fn language_names(&self) -> String {
+        self.servers
+            .iter()
+            .flat_map(|server| &server.languages)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Borrow the tool configuration.
@@ -254,19 +407,73 @@ impl LspTool {
 
     /// Shut down and terminate all active per-session language server subprocesses.
     pub async fn shutdown_all(&self) {
-        let drained: Vec<Arc<LspMuxClient>> = {
-            let mut guard = self.sessions.lock().await;
-            let vals = guard.values().cloned().collect();
-            guard.clear();
-            vals
-        };
-        for client in drained {
+        let drained = std::mem::take(&mut self.sessions.lock().await.clients);
+        for client in drained.into_values() {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort shutdown of every session; one failure must not stop the rest"
             )]
             let _ = client.shutdown().await;
         }
+    }
+
+    /// Revoke the authority of `session_id`: kill its language server, confined or not, and refuse
+    /// every later call of the session.
+    ///
+    /// Returns the exit status of each server that was killed.
+    ///
+    /// # Errors
+    ///
+    /// If a kill failed. The session stays revoked, and calling this again retries the kill.
+    pub async fn revoke_session(&self, session_id: SessionId) -> Result<Vec<ExitStatus>, LspError> {
+        let clients: Vec<_> = {
+            let mut sessions = self.sessions.lock().await;
+            sessions.revoked.insert(session_id);
+            sessions.of_session(session_id).cloned().collect()
+        };
+        let mut statuses = Vec::new();
+        let mut first_error = None;
+        for client in clients {
+            let killed = match client.principal() {
+                Some(principal) => principal.revoke_parent().await,
+                None => client.kill_process_tree().await.map(|()| Vec::new()),
+            };
+            match killed {
+                Ok(killed) => statuses.extend(killed),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(statuses), Err)
+    }
+
+    /// A principal that may only read the workspace and run the server, for a call that carries no
+    /// capabilities to derive one from.
+    fn minimal_principal(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Arc<LspServerPrincipal>, LspError> {
+        let mut parent_flags = CapFlags::empty();
+        parent_flags.fs_read = true;
+        parent_flags.process_spawn = true;
+        parent_flags.delegate = true;
+        let parent_caps = CapabilitySet {
+            flags: parent_flags,
+            resource_scope: self.config.workspace_scope,
+            secret_scope: ResourceScope::Empty,
+        };
+        let auth_domain =
+            AuthorizationDomain::new(format!("oms-tool-lsp-s{}", session_id.as_u64()))
+                .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
+        let principal = LspServerPrincipal::attenuate_for_workspace(
+            "lsp-server",
+            session_id,
+            auth_domain,
+            parent_caps,
+            self.config.workspace_scope,
+        )?;
+        Ok(Arc::new(principal))
     }
 
     fn authorize_invocation(
@@ -331,21 +538,41 @@ impl LspTool {
         Ok(None)
     }
 
+    /// Check a call that uses a running server. Starting it was authorized before.
+    fn authorize_query(&self, invocation: &ToolInvocation) -> Result<(), LspError> {
+        if let Some(layers) = &self.config.authority_layers {
+            admit_lsp_capabilities(layers, self.config.workspace_scope)?;
+        }
+        let grants = &invocation.granted_capabilities;
+        let needs_grant = self.config.require_invocation_grants || !grants.is_empty();
+        if needs_grant
+            && !capability_set_from_specs(grants, self.config.workspace_scope)
+                .flags
+                .fs_read
+        {
+            return Err(LspError::CapabilityDenied {
+                op: "lsp".to_owned(),
+                reason: "invocation lacks granted `FsRead` capability".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     async fn get_or_spawn_client(
         &self,
         invocation: &ToolInvocation,
+        server_index: usize,
     ) -> Result<Arc<LspMuxClient>, LspError> {
-        let principal_opt = self.authorize_invocation(invocation)?;
-
+        let client_key = (invocation.session_id, server_index);
         let mut guard = self.sessions.lock().await;
-        if let Some(existing) = guard.get(&invocation.session_id) {
-            if let Some(existing_principal) = existing.principal() {
-                existing_principal.check_active()?;
-            }
+        guard.check_active(invocation.session_id)?;
+        if let Some(existing) = guard.clients.get(&client_key) {
+            self.authorize_query(invocation)?;
             return Ok(Arc::clone(existing));
         }
+        let principal_opt = self.authorize_invocation(invocation)?;
 
-        let program = self.config.server_program.as_ref().ok_or_else(|| {
+        let server = self.servers.get(server_index).ok_or_else(|| {
             LspError::InvalidArgument(
                 "no LSP server binary configured on LspToolConfig (`--server-bin`)".to_owned(),
             )
@@ -354,49 +581,33 @@ impl LspTool {
         let mut client_cfg = LspClientConfig::for_workspace(&self.config.workspace_dir);
         client_cfg.request_timeout = self.config.request_timeout;
         client_cfg.max_frame_bytes = self.config.max_frame_bytes;
+        if let Some(env) = &server.env {
+            client_cfg.allowed_env.clone_from(env);
+        }
 
-        let client = match self.config.execution_mode {
+        // Both modes need a principal: it is what kills the server on revocation.
+        let principal = match principal_opt {
+            Some(principal) => principal,
+            None => self.minimal_principal(invocation.session_id)?,
+        };
+
+        let client = match server.execution_mode {
             LspExecutionMode::CleanEnvProcess => {
                 LspMuxClient::spawn_clean_env(
                     &self.config.workspace_dir,
-                    program,
-                    &self.config.server_args,
-                    principal_opt,
+                    &server.program,
+                    &server.args,
+                    Some(principal),
                     client_cfg,
                 )
                 .await?
             }
             LspExecutionMode::OsConfined => {
-                let principal = if let Some(principal) = principal_opt {
-                    principal
-                } else {
-                    // Mint a least-privilege read+spawn principal for confined execution.
-                    let mut parent_flags = oms_kernel::CapFlags::empty();
-                    parent_flags.fs_read = true;
-                    parent_flags.process_spawn = true;
-                    parent_flags.delegate = true;
-                    let parent_caps = CapabilitySet {
-                        flags: parent_flags,
-                        resource_scope: self.config.workspace_scope,
-                        secret_scope: ResourceScope::Empty,
-                    };
-                    let auth_domain = AuthorizationDomain::new(format!(
-                        "oms-tool-lsp-s{}",
-                        invocation.session_id.as_u64()
-                    ))
-                    .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
-                    Arc::new(LspServerPrincipal::attenuate_for_workspace(
-                        "lsp-server",
-                        invocation.session_id,
-                        auth_domain,
-                        parent_caps,
-                        self.config.workspace_scope,
-                    )?)
-                };
-                let mut policy = ConfinementPolicy::new(program, principal.auth_domain.as_str())
-                    .with_allow_network(false)
-                    .with_allow_subprocess(false)
-                    .with_allowed_env(client_cfg.allowed_env.clone());
+                let mut policy =
+                    ConfinementPolicy::new(&server.program, principal.auth_domain.as_str())
+                        .with_allow_network(false)
+                        .with_allow_subprocess(false)
+                        .with_allowed_env(client_cfg.allowed_env.clone());
                 if self.config.workspace_dir.is_dir() {
                     policy = policy
                         .with_read_only_path(&self.config.workspace_dir)
@@ -406,7 +617,7 @@ impl LspTool {
                     &self.config.workspace_dir,
                     principal,
                     policy,
-                    &self.config.server_args,
+                    &server.args,
                     client_cfg,
                 )
                 .await?
@@ -414,27 +625,110 @@ impl LspTool {
         };
 
         let arc = Arc::new(client);
-        guard.insert(invocation.session_id, Arc::clone(&arc));
+        guard.clients.insert(client_key, Arc::clone(&arc));
         Ok(arc)
     }
+
+    /// Whether the server runs, so that a call only reads through it. If another call holds the
+    /// sessions, it counts as not running.
+    fn is_running(&self, server_index: usize) -> bool {
+        self.sessions.try_lock().is_ok_and(|sessions| {
+            sessions
+                .clients
+                .keys()
+                .any(|(_, index)| *index == server_index)
+        })
+    }
+
+    /// The file that a call names, relative to the workspace.
+    fn target_subpath(
+        &self,
+        input: &LspToolInput,
+    ) -> Result<Option<RelativeResourcePath>, LspError> {
+        let Some(target) = input.target() else {
+            return Ok(None);
+        };
+        let root = self.root.as_ref().ok_or_else(|| {
+            LspError::InvalidArgument("the workspace directory is not valid".to_owned())
+        })?;
+        RelativeResourcePath::parse(root.relative_without_io(target)?)
+            .map(Some)
+            .map_err(|error| LspError::InvalidArgument(error.to_string()))
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "the resource handle ids are fixed constants that pass validation"
+)]
+fn resource_handle(id: &str) -> ResourceHandleId {
+    ResourceHandleId::new(id).expect("static handle valid")
+}
+
+fn workspace_read_capability(subpath: Option<RelativeResourcePath>) -> CapabilitySpec {
+    CapabilitySpec::FsRead {
+        root_handle: resource_handle(WORKSPACE_ROOT_HANDLE),
+        subpath,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }
+}
+
+/// What starting a server needs, besides reading the workspace.
+fn server_start_capabilities(allow_network: bool) -> [CapabilitySpec; 2] {
+    [
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![resource_handle(LSP_SERVER_PROGRAM_HANDLE)],
+            allow_network,
+        },
+        CapabilitySpec::Delegate {
+            max_depth: 1,
+            delegatable: vec![CapabilitySpec::FsRead {
+                root_handle: resource_handle(WORKSPACE_ROOT_HANDLE),
+                subpath: None,
+                constraints: FsConstraints::default(),
+            }],
+        },
+    ]
 }
 
 #[async_trait]
 impl Tool for LspTool {
-    #[expect(
-        clippy::expect_used,
-        reason = "both resource handle ids are fixed crate constants that pass validation"
-    )]
     fn descriptor(&self) -> ToolDescriptor {
-        let lsp_handle =
-            ResourceHandleId::new(LSP_SERVER_PROGRAM_HANDLE).expect("static handle valid");
-        let root_handle =
-            ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        let mut description = "Query a workspace-confined LSP 3.17 language server (`initialize`, `did_open`, `did_change`, `diagnostics`, `hover`, `definition`, `references`, `document_symbols`, `workspace_symbols`, `code_action`, `rename`, `shutdown`). `rename` and `code_action` return immutable validated `WorkspaceEditProposal`s without mutating disk.".to_owned();
+        let languages = self.language_names();
+        if !languages.is_empty() {
+            description.push_str(" Configured languages: ");
+            description.push_str(&languages);
+            description.push('.');
+        }
+        let mut unconfined = self
+            .servers
+            .iter()
+            .filter(|server| server.execution_mode == LspExecutionMode::CleanEnvProcess)
+            .peekable();
+        if unconfined.peek().is_some() {
+            description.push_str(
+                " The server process itself is not sandboxed: it has the full access of the user.",
+            );
+            let names: Vec<&str> = unconfined
+                .flat_map(|server| &server.languages)
+                .map(String::as_str)
+                .collect();
+            if !names.is_empty() {
+                description.push_str(" This applies to: ");
+                description.push_str(&names.join(", "));
+                description.push('.');
+            }
+        }
 
         ToolDescriptor {
             tool_id: LSP_TOOL_ID.to_owned(),
-            description: "Query a workspace-confined LSP 3.17 language server (`initialize`, `did_open`, `did_change`, `diagnostics`, `hover`, `definition`, `references`, `document_symbols`, `workspace_symbols`, `code_action`, `rename`, `shutdown`). `rename` and `code_action` return immutable validated `WorkspaceEditProposal`s without mutating disk."
-                .to_owned(),
+            description,
             input_schema_json: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -467,7 +761,7 @@ impl Tool for LspTool {
                     },
                     "language_id": {
                         "type": "string",
-                        "description": "Optional LSP languageId for `did_open`."
+                        "description": "LSP languageId for `did_open`. Also selects the server, by default from the file extension. Needed for calls without a file if several servers are configured."
                     },
                     "text": {
                         "type": "string",
@@ -523,31 +817,39 @@ impl Tool for LspTool {
             approval_severity: ApprovalSeverity::Low,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: vec![
-                CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles: vec![lsp_handle],
-                    allow_network: false,
-                },
-                CapabilitySpec::FsRead {
-                    root_handle: root_handle.clone(),
-                    subpath: None,
-                    constraints: FsConstraints {
-                        max_read_bytes: None,
-                        allow_list_dir: true,
-                        allow_subdirectories: true,
-                        allowed_extensions: Vec::new(),
-                    },
-                },
-                CapabilitySpec::Delegate {
-                    max_depth: 1,
-                    delegatable: vec![CapabilitySpec::FsRead {
-                        root_handle,
-                        subpath: None,
-                        constraints: FsConstraints::default(),
-                    }],
-                },
-            ],
+            required_capabilities: {
+                let [spawn, delegate] = server_start_capabilities(false);
+                vec![spawn, workspace_read_capability(None), delegate]
+            },
         }
+    }
+
+    /// Reading the file that the call names, and starting the server if it does not run yet. An
+    /// unconfined server also gets the network and all files.
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input = LspToolInput::parse(arguments)?;
+        let read = workspace_read_capability(self.target_subpath(&input)?);
+        if input.op == LspOp::Shutdown {
+            return Ok(vec![read]);
+        }
+        let server_index = self.select_server(&input)?;
+        if self.is_running(server_index) {
+            return Ok(vec![read]);
+        }
+        let is_unconfined = self
+            .servers
+            .get(server_index)
+            .is_some_and(|server| server.execution_mode == LspExecutionMode::CleanEnvProcess);
+        let [spawn, delegate] = server_start_capabilities(is_unconfined);
+        let mut capabilities = vec![spawn, read, delegate];
+        if is_unconfined {
+            capabilities.push(CapabilitySpec::FsWrite {
+                root_handle: resource_handle(HOST_FILESYSTEM_HANDLE),
+                subpath: None,
+                max_write_bytes: None,
+            });
+        }
+        Ok(capabilities)
     }
 
     async fn execute(
@@ -561,15 +863,21 @@ impl Tool for LspTool {
             ));
         }
 
-        let input: LspToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid LSP tool arguments: {error}"))
-            })?;
+        let input = LspToolInput::parse(&invocation.arguments_json)?;
 
         if input.op == LspOp::Shutdown {
-            self.authorize_invocation(&invocation)?;
-            let existing = self.sessions.lock().await.remove(&invocation.session_id);
-            if let Some(client) = existing {
+            self.authorize_query(&invocation)?;
+            let existing: Vec<_> = {
+                let mut sessions = self.sessions.lock().await;
+                sessions.check_active(invocation.session_id)?;
+                let session = (invocation.session_id, 0)..=(invocation.session_id, usize::MAX);
+                sessions
+                    .clients
+                    .extract_if(session, |_, _| true)
+                    .map(|(_, client)| client)
+                    .collect()
+            };
+            for client in existing {
                 client.shutdown().await?;
             }
             return Ok(ToolOutput {
@@ -585,7 +893,8 @@ impl Tool for LspTool {
             });
         }
 
-        let client = self.get_or_spawn_client(&invocation).await?;
+        let server_index = self.select_server(&input)?;
+        let client = self.get_or_spawn_client(&invocation, server_index).await?;
 
         // Ensure LSP session is initialized automatically before document/symbol requests.
         if input.op != LspOp::Initialize {
