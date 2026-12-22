@@ -959,12 +959,12 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
 }
 
 // ============================================================================
-// Security Regression Tests (C3, H10, M2)
+// Links, missing grants and symbols outside the workspace
 // ============================================================================
 
 #[cfg(unix)] // Making a link needs a privilege on Windows.
 #[test]
-fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
+fn dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
     use std::os::unix::fs::symlink;
 
     use oms_tool_lsp::WorkspaceRoot;
@@ -1039,7 +1039,7 @@ fn c3_dangling_symlink_lazy_root_and_intra_workspace_git_symlink_blocked() {
 }
 
 #[tokio::test]
-async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
+async fn require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
     use oms_tool_lsp::WorkspaceRoot;
 
     let tmp = tempfile::tempdir().expect("tempdir");
