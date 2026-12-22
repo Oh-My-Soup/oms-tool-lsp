@@ -5,6 +5,7 @@
 //! so it runs cleanly inside `oms-confinement` (Landlock + seccomp-BPF).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::indexing_slicing, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -48,9 +49,9 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().ok();
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
             }
         }
     }
@@ -60,13 +61,13 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     let val: Value = serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(Some(val))
 }
 
 fn write_frame<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(&body)?;
     writer.flush()
@@ -103,7 +104,7 @@ fn compute_diagnostics(text: &str) -> Vec<Value> {
     diags
 }
 
-fn handle_message<W: Write>(state: &mut MockState, msg: Value, out: &mut W) -> io::Result<()> {
+fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> io::Result<()> {
     let method = msg
         .get("method")
         .and_then(Value::as_str)
@@ -115,7 +116,7 @@ fn handle_message<W: Write>(state: &mut MockState, msg: Value, out: &mut W) -> i
     match method.as_str() {
         "initialize" => {
             if let Some(root) = params.get("rootUri").and_then(Value::as_str) {
-                state.root_uri = root.trim_end_matches('/').to_owned();
+                root.trim_end_matches('/').clone_into(&mut state.root_uri);
             }
             let mut caps = json!({
                 "textDocumentSync": 1,
@@ -214,8 +215,7 @@ fn handle_message<W: Write>(state: &mut MockState, msg: Value, out: &mut W) -> i
             let items = state
                 .docs
                 .get(uri)
-                .map(|d| compute_diagnostics(&d.text))
-                .unwrap_or_default();
+                .map_or_default(|doc| compute_diagnostics(&doc.text));
             let resp = json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -235,7 +235,7 @@ fn handle_message<W: Write>(state: &mut MockState, msg: Value, out: &mut W) -> i
             let doc_triggers_oversize = state
                 .docs
                 .get(uri)
-                .is_some_and(|d| d.text.contains("TRIGGER_OVERSIZE_FRAME"));
+                .is_some_and(|doc| doc.text.contains("TRIGGER_OVERSIZE_FRAME"));
 
             if state.emit_oversize_on_hover || doc_triggers_oversize {
                 // Deliberately write an oversized Content-Length header (64 MiB) without
@@ -245,7 +245,7 @@ fn handle_message<W: Write>(state: &mut MockState, msg: Value, out: &mut W) -> i
                 return Ok(());
             }
 
-            let ver = state.docs.get(uri).map_or(0, |d| d.version);
+            let ver = state.docs.get(uri).map_or(0, |doc| doc.version);
             let line = params
                 .pointer("/position/line")
                 .and_then(Value::as_u64)
@@ -395,11 +395,7 @@ fn handle_message<W: Write>(state: &mut MockState, msg: Value, out: &mut W) -> i
                 .pointer("/textDocument/uri")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let doc_text = state
-                .docs
-                .get(uri)
-                .map(|d| d.text.as_str())
-                .unwrap_or_default();
+            let doc_text = state.docs.get(uri).map_or_default(|doc| doc.text.as_str());
 
             let edit_target_uri = if doc_text.contains("MALICIOUS_GIT_ACTION") {
                 format!("{}/.git/config", state.root_uri)
@@ -614,7 +610,7 @@ fn main() {
     while !state.should_exit {
         match read_frame(&mut reader) {
             Ok(Some(msg)) => {
-                if handle_message(&mut state, msg, &mut writer).is_err() {
+                if handle_message(&mut state, &msg, &mut writer).is_err() {
                     break;
                 }
             }

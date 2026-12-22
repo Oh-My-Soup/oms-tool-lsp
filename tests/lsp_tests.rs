@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     os::unix::fs::symlink,
@@ -268,7 +269,9 @@ async fn test_1_live_stdio_lsp_mux_roundtrip_all_operations() {
             assert_eq!(items[0].children.len(), 1);
             assert_eq!(items[0].children[0].name, "answer");
         }
-        other => panic!("expected hierarchical document symbols, got {other:?}"),
+        other @ DocumentSymbolsResult::Flat(_) => {
+            panic!("expected hierarchical document symbols, got {other:?}")
+        }
     }
 
     // 9. workspace_symbols
@@ -545,7 +548,7 @@ async fn test_4_outside_workspace_did_open_and_traversal_rejected_before_reachin
 
     // DiagnosticsLedger must be completely empty because zero documents reached the server!
     let all_diags = client.diagnostics(None).await.expect("diagnostics");
-    assert!(all_diags.is_empty());
+    assert_eq!(all_diags, [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]);
 
     client.shutdown().await.expect("shutdown");
 }
@@ -771,8 +774,8 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
     let policy = ConfinementPolicy::new(lsp_rpc_server_bin(), "oms-store-smoke:oms/tool-lsp")
         .with_allow_network(false)
         .with_allow_subprocess(false);
-    assert!(policy.read_only_paths.is_empty());
-    assert!(policy.read_write_paths.is_empty());
+    assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+    assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
 
     let mut child =
         spawn_confined(&policy, std::iter::empty::<&str>()).expect("spawn confined oms-tool-lsp");
@@ -1118,7 +1121,7 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
         while let Ok(Some(req)) = oms_tool_lsp::read_lsp_frame(
             &mut reader,
             oms_tool_lsp::DEFAULT_MAX_HEADER_BYTES,
-            oms_tool_lsp::DEFAULT_MAX_FRAME_BYTES,
+            DEFAULT_MAX_FRAME_BYTES,
         )
         .await
         {
@@ -1154,7 +1157,7 @@ async fn h10_require_explicit_delegate_grant_and_filter_workspace_symbols_uris()
                 let _ = oms_tool_lsp::write_lsp_frame(
                     &mut server_write,
                     &resp,
-                    oms_tool_lsp::DEFAULT_MAX_FRAME_BYTES,
+                    DEFAULT_MAX_FRAME_BYTES,
                 )
                 .await;
                 break;

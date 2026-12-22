@@ -261,6 +261,10 @@ impl LspTool {
             vals
         };
         for client in drained {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort shutdown of every session; one failure must not stop the rest"
+            )]
             let _ = client.shutdown().await;
         }
     }
@@ -295,7 +299,7 @@ impl LspTool {
                     "oms-tool-lsp-s{}",
                     invocation.session_id.as_u64()
                 ))
-                .map_err(|e| LspError::InvalidArgument(e.to_string()))?;
+                .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
                 let principal = LspServerPrincipal::attenuate_for_workspace(
                     "lsp-server",
                     invocation.session_id,
@@ -312,7 +316,7 @@ impl LspTool {
                 "oms-tool-lsp-s{}",
                 invocation.session_id.as_u64()
             ))
-            .map_err(|e| LspError::InvalidArgument(e.to_string()))?;
+            .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
             let requested = required_lsp_server_capabilities(self.config.workspace_scope);
             let principal = LspServerPrincipal::attenuate(
                 "lsp-server",
@@ -335,8 +339,8 @@ impl LspTool {
 
         let mut guard = self.sessions.lock().await;
         if let Some(existing) = guard.get(&invocation.session_id) {
-            if let Some(p) = existing.principal() {
-                p.check_active()?;
+            if let Some(existing_principal) = existing.principal() {
+                existing_principal.check_active()?;
             }
             return Ok(Arc::clone(existing));
         }
@@ -363,32 +367,31 @@ impl LspTool {
                 .await?
             }
             LspExecutionMode::OsConfined => {
-                let principal = match principal_opt {
-                    Some(p) => p,
-                    None => {
-                        // Mint a least-privilege read+spawn principal for confined execution.
-                        let mut parent_flags = oms_kernel::CapFlags::empty();
-                        parent_flags.fs_read = true;
-                        parent_flags.process_spawn = true;
-                        parent_flags.delegate = true;
-                        let parent_caps = CapabilitySet {
-                            flags: parent_flags,
-                            resource_scope: self.config.workspace_scope,
-                            secret_scope: ResourceScope::Empty,
-                        };
-                        let auth_domain = AuthorizationDomain::new(format!(
-                            "oms-tool-lsp-s{}",
-                            invocation.session_id.as_u64()
-                        ))
-                        .map_err(|e| LspError::InvalidArgument(e.to_string()))?;
-                        Arc::new(LspServerPrincipal::attenuate_for_workspace(
-                            "lsp-server",
-                            invocation.session_id,
-                            auth_domain,
-                            parent_caps,
-                            self.config.workspace_scope,
-                        )?)
-                    }
+                let principal = if let Some(principal) = principal_opt {
+                    principal
+                } else {
+                    // Mint a least-privilege read+spawn principal for confined execution.
+                    let mut parent_flags = oms_kernel::CapFlags::empty();
+                    parent_flags.fs_read = true;
+                    parent_flags.process_spawn = true;
+                    parent_flags.delegate = true;
+                    let parent_caps = CapabilitySet {
+                        flags: parent_flags,
+                        resource_scope: self.config.workspace_scope,
+                        secret_scope: ResourceScope::Empty,
+                    };
+                    let auth_domain = AuthorizationDomain::new(format!(
+                        "oms-tool-lsp-s{}",
+                        invocation.session_id.as_u64()
+                    ))
+                    .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
+                    Arc::new(LspServerPrincipal::attenuate_for_workspace(
+                        "lsp-server",
+                        invocation.session_id,
+                        auth_domain,
+                        parent_caps,
+                        self.config.workspace_scope,
+                    )?)
                 };
                 let mut policy = ConfinementPolicy::new(program, principal.auth_domain.as_str())
                     .with_allow_network(false)
@@ -418,6 +421,10 @@ impl LspTool {
 
 #[async_trait]
 impl Tool for LspTool {
+    #[expect(
+        clippy::expect_used,
+        reason = "both resource handle ids are fixed crate constants that pass validation"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         let lsp_handle =
             ResourceHandleId::new(LSP_SERVER_PROGRAM_HANDLE).expect("static handle valid");
@@ -555,7 +562,9 @@ impl Tool for LspTool {
         }
 
         let input: LspToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid LSP tool arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid LSP tool arguments: {error}"))
+            })?;
 
         if input.op == LspOp::Shutdown {
             self.authorize_invocation(&invocation)?;
@@ -672,8 +681,8 @@ impl Tool for LspTool {
                 for snap in &snapshots {
                     total_errors += snap.error_count;
                     total_warnings += snap.warning_count;
-                    for d in &snap.diagnostics {
-                        lines.push(d.format_line(&snap.relative_path));
+                    for diagnostic in &snap.diagnostics {
+                        lines.push(diagnostic.format_line(&snap.relative_path));
                     }
                 }
                 let text = if lines.is_empty() {
@@ -700,8 +709,8 @@ impl Tool for LspTool {
                 let hover = client.hover(target, pos).await?;
                 let text = hover
                     .as_ref()
-                    .map(|h| h.markdown.clone())
-                    .filter(|s| !s.is_empty())
+                    .map(|info| info.markdown.clone())
+                    .filter(|markdown| !markdown.is_empty())
                     .unwrap_or_else(|| "No hover information.".to_owned());
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text }],
@@ -723,12 +732,12 @@ impl Tool for LspTool {
                 } else {
                     locations
                         .iter()
-                        .map(|l| {
+                        .map(|location| {
                             format!(
                                 "{}:{}:{}",
-                                l.uri,
-                                l.range.start.line + 1,
-                                l.range.start.character + 1
+                                location.uri,
+                                location.range.start.line + 1,
+                                location.range.start.character + 1
                             )
                         })
                         .collect::<Vec<_>>()
@@ -755,12 +764,12 @@ impl Tool for LspTool {
                 } else {
                     locations
                         .iter()
-                        .map(|l| {
+                        .map(|location| {
                             format!(
                                 "{}:{}:{}",
-                                l.uri,
-                                l.range.start.line + 1,
-                                l.range.start.character + 1
+                                location.uri,
+                                location.range.start.line + 1,
+                                location.range.start.character + 1
                             )
                         })
                         .collect::<Vec<_>>()
@@ -781,8 +790,8 @@ impl Tool for LspTool {
                 let target = input.target_uri_or_file("document_symbols")?;
                 let symbols = client.document_symbols(target).await?;
                 let count = match &symbols {
-                    DocumentSymbolsResult::Hierarchical(v) => v.len(),
-                    DocumentSymbolsResult::Flat(v) => v.len(),
+                    DocumentSymbolsResult::Hierarchical(items) => items.len(),
+                    DocumentSymbolsResult::Flat(items) => items.len(),
                 };
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
@@ -859,7 +868,9 @@ impl Tool for LspTool {
                 })
             }
 
-            LspOp::Shutdown => unreachable!("handled above"),
+            LspOp::Shutdown => Err(SdkError::Internal(
+                "LSP `shutdown` reached client dispatch".to_owned(),
+            )),
         }
     }
 }

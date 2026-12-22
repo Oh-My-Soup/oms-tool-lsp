@@ -163,7 +163,7 @@ impl LatchedTransportFault {
 enum SupervisedProcess {
     Confined(Arc<Mutex<Option<ConfinedChild>>>),
     CleanEnv {
-        child: Mutex<Option<tokio::process::Child>>,
+        child: Box<Mutex<Option<tokio::process::Child>>>,
         pgid: Option<u32>,
     },
     ExternalStreams,
@@ -245,6 +245,11 @@ impl LspMuxClient {
     /// Spawn a language server subprocess in a dedicated process group (`setpgid(0, 0)`)
     /// with a cleared, sanitized environment (`env_clear` + explicit allowlist) and
     /// optional [`LspServerPrincipal`] capability attenuation check.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public async signature that callers await"
+    )]
     pub async fn spawn_clean_env<I, S>(
         workspace_dir: impl AsRef<Path>,
         program: impl AsRef<Path>,
@@ -256,8 +261,8 @@ impl LspMuxClient {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        if let Some(ref p) = principal {
-            p.check_active()?;
+        if let Some(ref authority) = principal {
+            authority.check_active()?;
         }
         let workspace = WorkspaceRoot::new(workspace_dir)?;
         let program_path: PathBuf = program.as_ref().to_path_buf();
@@ -274,16 +279,16 @@ impl LspMuxClient {
         if workspace.as_path().is_dir() {
             std_cmd.current_dir(workspace.as_path());
         }
-        for (k, v) in &config.allowed_env {
-            std_cmd.env(k, v);
+        for (key, value) in &config.allowed_env {
+            std_cmd.env(key, value);
         }
 
         let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|error| {
             LspError::Io(format!(
-                "failed spawning LSP server `{}`: {e}",
+                "failed spawning LSP server `{}`: {error}",
                 program_path.display()
             ))
         })?;
@@ -304,7 +309,7 @@ impl LspMuxClient {
             stdout,
             pid,
             SupervisedProcess::CleanEnv {
-                child: Mutex::new(Some(child)),
+                child: Box::new(Mutex::new(Some(child))),
                 pgid: pid,
             },
         ))
@@ -398,12 +403,12 @@ impl LspMuxClient {
     pub async fn document_version(&self, uri_or_path: &str) -> Result<Option<i64>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
         let guard = self.open_docs.lock().await;
-        Ok(guard.get(&contained.uri).map(|d| d.version))
+        Ok(guard.get(&contained.uri).map(|document| document.version))
     }
 
     fn check_ready_for_io(&self) -> Result<(), LspError> {
-        if let Some(ref p) = self.principal {
-            p.check_active()?;
+        if let Some(ref authority) = self.principal {
+            authority.check_active()?;
         }
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(LspError::TransportClosed(
@@ -444,7 +449,7 @@ impl LspMuxClient {
             .await
             .map_err(|_| LspError::Timeout {
                 method: method.to_owned(),
-                timeout_ms: timeout.as_millis() as u64,
+                timeout_ms: timeout_millis(timeout),
             })??;
         Ok(())
     }
@@ -492,7 +497,7 @@ impl LspMuxClient {
                 self.state.pending.lock().await.remove(&id);
                 return Err(LspError::Timeout {
                     method: method.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
+                    timeout_ms: timeout_millis(timeout),
                 });
             }
             Ok(Err(err)) => {
@@ -514,7 +519,7 @@ impl LspMuxClient {
                 self.state.pending.lock().await.remove(&id);
                 Err(LspError::Timeout {
                     method: method.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
+                    timeout_ms: timeout_millis(timeout),
                 })
             }
         }
@@ -531,12 +536,10 @@ impl LspMuxClient {
         }
 
         let root_uri = self.workspace.root_uri();
-        let ws_name = self
-            .workspace
-            .as_path()
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "workspace".to_owned());
+        let ws_name = self.workspace.as_path().file_name().map_or_else(
+            || "workspace".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
 
         let params = json!({
             "processId": std::process::id(),
@@ -601,7 +604,7 @@ impl LspMuxClient {
             .unwrap_or_else(|| json!({}));
         let supports_pull_diagnostics = capabilities
             .get("diagnosticProvider")
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+            .is_some_and(|provider| !provider.is_null() && provider != &Value::Bool(false));
         let server_name = result
             .pointer("/serverInfo/name")
             .and_then(Value::as_str)
@@ -624,7 +627,7 @@ impl LspMuxClient {
     }
 
     /// 2. `did_open`: Validate URI containment, track document at initial version (or bump on reopen),
-    /// and send `textDocument/didOpen`.
+    ///    and send `textDocument/didOpen`.
     pub async fn did_open(
         &self,
         uri_or_path: &str,
@@ -632,9 +635,10 @@ impl LspMuxClient {
         text: String,
     ) -> Result<OpenDocumentState, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
-        let lang = language_id
-            .map(str::to_owned)
-            .unwrap_or_else(|| infer_language_id(&contained.abs_path).to_owned());
+        let lang = language_id.map_or_else(
+            || infer_language_id(&contained.abs_path).to_owned(),
+            str::to_owned,
+        );
 
         let record = {
             let mut docs = self.open_docs.lock().await;
@@ -669,7 +673,7 @@ impl LspMuxClient {
     }
 
     /// 3. `did_change`: Validate URI containment, advance monotonic writethrough document version,
-    /// update tracked text, and send `textDocument/didChange`.
+    ///    update tracked text, and send `textDocument/didChange`.
     pub async fn did_change(
         &self,
         uri_or_path: &str,
@@ -680,50 +684,47 @@ impl LspMuxClient {
 
         let updated = {
             let mut docs = self.open_docs.lock().await;
-            match docs.get(&contained.uri).cloned() {
-                Some(prev) => {
-                    let next_ver = match explicit_version {
-                        Some(v) if v > prev.version => v,
-                        Some(v) => {
-                            return Err(LspError::InvalidArgument(format!(
-                                "did_change version {v} must be strictly greater than current version {}",
-                                prev.version
-                            )));
-                        }
-                        None => prev.version.saturating_add(1),
-                    };
-                    let state = OpenDocumentState {
-                        uri: prev.uri.clone(),
-                        relative_path: prev.relative_path,
-                        language_id: prev.language_id,
-                        version: next_ver,
-                        text: new_text,
-                    };
-                    docs.insert(prev.uri, state.clone());
-                    state
-                }
-                None => {
-                    let Some(ver) = explicit_version else {
+            if let Some(prev) = docs.get(&contained.uri).cloned() {
+                let next_ver = match explicit_version {
+                    Some(requested) if requested > prev.version => requested,
+                    Some(requested) => {
                         return Err(LspError::InvalidArgument(format!(
-                            "document `{}` must be opened via `did_open` before `did_change`",
-                            contained.relative_path
+                            "did_change version {requested} must be strictly greater than current version {}",
+                            prev.version
                         )));
-                    };
-                    if ver < 1 {
-                        return Err(LspError::InvalidArgument(
-                            "explicit document version must be >= 1".to_owned(),
-                        ));
                     }
-                    let state = OpenDocumentState {
-                        uri: contained.uri.clone(),
-                        relative_path: contained.relative_path,
-                        language_id: infer_language_id(&contained.abs_path).to_owned(),
-                        version: ver,
-                        text: new_text,
-                    };
-                    docs.insert(contained.uri, state.clone());
-                    state
+                    None => prev.version.saturating_add(1),
+                };
+                let state = OpenDocumentState {
+                    uri: prev.uri.clone(),
+                    relative_path: prev.relative_path,
+                    language_id: prev.language_id,
+                    version: next_ver,
+                    text: new_text,
+                };
+                docs.insert(prev.uri, state.clone());
+                state
+            } else {
+                let Some(ver) = explicit_version else {
+                    return Err(LspError::InvalidArgument(format!(
+                        "document `{}` must be opened via `did_open` before `did_change`",
+                        contained.relative_path
+                    )));
+                };
+                if ver < 1 {
+                    return Err(LspError::InvalidArgument(
+                        "explicit document version must be >= 1".to_owned(),
+                    ));
                 }
+                let state = OpenDocumentState {
+                    uri: contained.uri.clone(),
+                    relative_path: contained.relative_path,
+                    language_id: infer_language_id(&contained.abs_path).to_owned(),
+                    version: ver,
+                    text: new_text,
+                };
+                docs.insert(contained.uri, state.clone());
+                state
             }
         };
 
@@ -774,12 +775,16 @@ impl LspMuxClient {
                 let ledger = self.state.ledger.lock().await;
                 return Ok(ledger.get(&contained.uri).cloned());
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "both a notification and an elapsed deadline re-check the ledger"
+            )]
             let _ = tokio::time::timeout(deadline - now, notified).await;
         }
     }
 
     /// 4. `diagnostics`: Query the live [`DiagnosticsLedger`] (populated by `publishDiagnostics`
-    /// and `textDocument/diagnostic` pull queries when supported by the server).
+    ///    and `textDocument/diagnostic` pull queries when supported by the server).
     pub async fn diagnostics(
         &self,
         uri_or_path: Option<&str>,
@@ -791,7 +796,7 @@ impl LspMuxClient {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|s| s.supports_pull_diagnostics);
+                .is_some_and(|init| init.supports_pull_diagnostics);
 
             if supports_pull {
                 if let Ok(resp) = self
@@ -812,7 +817,7 @@ impl LspMuxClient {
                                 .lock()
                                 .await
                                 .get(&contained.uri)
-                                .map(|d| d.version);
+                                .map(|document| document.version);
                             let snap = self.state.ledger.lock().await.record(
                                 contained.uri.clone(),
                                 contained.relative_path.clone(),
@@ -830,7 +835,7 @@ impl LspMuxClient {
                     .lock()
                     .await
                     .get(&contained.uri)
-                    .map(|d| d.version);
+                    .map(|document| document.version);
                 let _ = self
                     .wait_for_diagnostics(&contained.uri, expected_ver, Duration::from_millis(100))
                     .await?;
@@ -882,7 +887,7 @@ impl LspMuxClient {
         let range = resp
             .get("range")
             .cloned()
-            .and_then(|v| serde_json::from_value::<Range>(v).ok());
+            .and_then(|value| serde_json::from_value::<Range>(value).ok());
         let markdown = extract_hover_contents(resp.get("contents"));
         Ok(Some(HoverInfo { markdown, range }))
     }
@@ -955,20 +960,26 @@ impl LspMuxClient {
         if arr.is_empty() {
             return Ok(DocumentSymbolsResult::Hierarchical(Vec::new()));
         }
-        if arr[0].get("selectionRange").is_some() {
-            let syms: Vec<DocumentSymbol> = serde_json::from_value(resp)
-                .map_err(|e| LspError::Protocol(format!("invalid DocumentSymbol[]: {e}")))?;
+        if arr
+            .first()
+            .is_some_and(|first| first.get("selectionRange").is_some())
+        {
+            let syms: Vec<DocumentSymbol> = serde_json::from_value(resp).map_err(|error| {
+                LspError::Protocol(format!("invalid DocumentSymbol[]: {error}"))
+            })?;
             Ok(DocumentSymbolsResult::Hierarchical(syms))
         } else {
-            let raw_syms: Vec<SymbolInformation> = serde_json::from_value(resp)
-                .map_err(|e| LspError::Protocol(format!("invalid SymbolInformation[]: {e}")))?;
+            let raw_syms: Vec<SymbolInformation> =
+                serde_json::from_value(resp).map_err(|error| {
+                    LspError::Protocol(format!("invalid SymbolInformation[]: {error}"))
+                })?;
             let syms = self.filter_contained_symbols(raw_syms);
             Ok(DocumentSymbolsResult::Flat(syms))
         }
     }
 
     /// 9. `workspace_symbols`: Query `workspace/symbol`, filtering out any symbol whose
-    /// `location.uri` resolves outside the authorized workspace root.
+    ///    `location.uri` resolves outside the authorized workspace root.
     pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<SymbolInformation>, LspError> {
         let resp = self
             .send_request("workspace/symbol", json!({ "query": query }))
@@ -976,8 +987,9 @@ impl LspMuxClient {
         if resp.is_null() {
             return Ok(Vec::new());
         }
-        let raw_syms = serde_json::from_value::<Vec<SymbolInformation>>(resp)
-            .map_err(|e| LspError::Protocol(format!("invalid workspace/symbol response: {e}")))?;
+        let raw_syms = serde_json::from_value::<Vec<SymbolInformation>>(resp).map_err(|error| {
+            LspError::Protocol(format!("invalid workspace/symbol response: {error}"))
+        })?;
         Ok(self.filter_contained_symbols(raw_syms))
     }
 
@@ -993,7 +1005,7 @@ impl LspMuxClient {
     }
 
     /// 10. `code_action`: Query `textDocument/codeAction` and convert every embedded `WorkspaceEdit`
-    /// into a validated, immutable [`WorkspaceEditProposal`].
+    ///     into a validated, immutable [`WorkspaceEditProposal`].
     ///
     /// Fails closed if ANY returned edit targets an outside-workspace URI or protected `.git/` path!
     pub async fn code_action(
@@ -1007,16 +1019,14 @@ impl LspMuxClient {
             let ledger = self.state.ledger.lock().await;
             ledger
                 .get(&contained.uri)
-                .map(|s| s.diagnostics.clone())
-                .unwrap_or_default()
+                .map_or_default(|snapshot| snapshot.diagnostics.clone())
         };
 
-        let mut context = json!({
-            "diagnostics": file_diags,
-            "triggerKind": 1,
-        });
+        let mut context = serde_json::Map::new();
+        context.insert("diagnostics".to_owned(), json!(file_diags));
+        context.insert("triggerKind".to_owned(), json!(1));
         if let Some(only) = only_kinds {
-            context["only"] = json!(only);
+            context.insert("only".to_owned(), json!(only));
         }
 
         let resp = self
@@ -1053,9 +1063,9 @@ impl LspMuxClient {
             let edit_proposal = match item.get("edit") {
                 Some(edit_val) if !edit_val.is_null() => {
                     let raw_edit: RawWorkspaceEdit = serde_json::from_value(edit_val.clone())
-                        .map_err(|e| {
+                        .map_err(|error| {
                             LspError::InvalidWorkspaceEdit(format!(
-                                "invalid WorkspaceEdit in codeAction `{title}`: {e}"
+                                "invalid WorkspaceEdit in codeAction `{title}`: {error}"
                             ))
                         })?;
                     Some(WorkspaceEditProposal::from_raw(&self.workspace, &raw_edit)?)
@@ -1082,7 +1092,7 @@ impl LspMuxClient {
     }
 
     /// 11. `rename`: Query `textDocument/rename` and return a validated, immutable
-    /// [`WorkspaceEditProposal`] without writing to disk.
+    ///     [`WorkspaceEditProposal`] without writing to disk.
     ///
     /// Fails closed if ANY target URI in the server's `WorkspaceEdit` escapes `workspace_root`
     /// (e.g. `file:///etc/passwd`, `~/.bashrc`, `../escape.rs`) or touches `.git/`!
@@ -1118,17 +1128,21 @@ impl LspMuxClient {
             });
         }
 
-        let raw_edit: RawWorkspaceEdit = serde_json::from_value(resp).map_err(|e| {
-            LspError::InvalidWorkspaceEdit(format!("invalid WorkspaceEdit from rename: {e}"))
+        let raw_edit: RawWorkspaceEdit = serde_json::from_value(resp).map_err(|error| {
+            LspError::InvalidWorkspaceEdit(format!("invalid WorkspaceEdit from rename: {error}"))
         })?;
         WorkspaceEditProposal::from_raw(&self.workspace, &raw_edit)
     }
 
     /// 12. `shutdown`: Send LSP `shutdown` request + `exit` notification, close stdin,
-    /// and terminate the entire supervised process group (`kill_tree`).
+    ///     and terminate the entire supervised process group (`kill_tree`).
     pub async fn shutdown(&self) -> Result<(), LspError> {
         if !self.shut_down.swap(true, Ordering::SeqCst) {
             // Best-effort graceful LSP shutdown -> exit bounded by 1s before hard tree kill.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort graceful shutdown; the process tree is killed afterwards regardless"
+            )]
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
@@ -1173,18 +1187,26 @@ impl LspMuxClient {
         match &self.process {
             SupervisedProcess::Confined(slot) => {
                 if let Some(mut child) = slot.lock().await.take() {
-                    child.kill_tree().await.map_err(|e| {
-                        LspError::Io(format!("ConfinedChild::kill_tree failed: {e}"))
+                    child.kill_tree().await.map_err(|error| {
+                        LspError::Io(format!("ConfinedChild::kill_tree failed: {error}"))
                     })?;
                 }
             }
             SupervisedProcess::CleanEnv { child, pgid } => {
-                if let Some(mut c) = child.lock().await.take() {
+                if let Some(mut server) = child.lock().await.take() {
                     if let Some(group_id) = *pgid {
                         signal_process_group_kill(group_id);
                     }
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort kill; the server may already have exited"
+                    )]
+                    let _ = server.kill().await;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reap; the server may already have been reaped"
+                    )]
+                    let _ = server.wait().await;
                 }
             }
             SupervisedProcess::ExternalStreams => {}
@@ -1198,24 +1220,28 @@ impl LspMuxClient {
         }
         let raw_locations: Vec<Location> = if resp.is_object() {
             let loc: Location = serde_json::from_value(resp)
-                .map_err(|e| LspError::Protocol(format!("invalid Location object: {e}")))?;
+                .map_err(|error| LspError::Protocol(format!("invalid Location object: {error}")))?;
             vec![loc]
         } else if let Some(arr) = resp.as_array() {
             if arr.is_empty() {
                 Vec::new()
-            } else if arr[0].get("targetUri").is_some() {
-                let links: Vec<LocationLink> = serde_json::from_value(resp)
-                    .map_err(|e| LspError::Protocol(format!("invalid LocationLink[]: {e}")))?;
+            } else if arr
+                .first()
+                .is_some_and(|first| first.get("targetUri").is_some())
+            {
+                let links: Vec<LocationLink> = serde_json::from_value(resp).map_err(|error| {
+                    LspError::Protocol(format!("invalid LocationLink[]: {error}"))
+                })?;
                 links
                     .into_iter()
-                    .map(|l| Location {
-                        uri: l.target_uri,
-                        range: l.target_selection_range,
+                    .map(|link| Location {
+                        uri: link.target_uri,
+                        range: link.target_selection_range,
                     })
                     .collect()
             } else {
                 serde_json::from_value::<Vec<Location>>(resp)
-                    .map_err(|e| LspError::Protocol(format!("invalid Location[]: {e}")))?
+                    .map_err(|error| LspError::Protocol(format!("invalid Location[]: {error}")))?
             }
         } else {
             return Err(LspError::Protocol(
@@ -1241,17 +1267,25 @@ impl Drop for LspMuxClient {
             SupervisedProcess::Confined(ref slot) => {
                 if let Ok(mut guard) = slot.try_lock() {
                     if let Some(ref mut child) = *guard {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort kill in Drop, which cannot report errors"
+                        )]
                         let _ = child.start_kill_tree();
                     }
                 }
             }
             SupervisedProcess::CleanEnv { ref child, pgid } => {
                 if let Ok(mut guard) = child.try_lock() {
-                    if let Some(ref mut c) = *guard {
+                    if let Some(ref mut server) = *guard {
                         if let Some(group_id) = pgid {
                             signal_process_group_kill(group_id);
                         }
-                        let _ = c.start_kill();
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort kill in Drop, which cannot report errors"
+                        )]
+                        let _ = server.start_kill();
                     }
                 }
             }
@@ -1263,6 +1297,14 @@ impl Drop for LspMuxClient {
             }
         }
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "request timeouts are far below u64::MAX milliseconds"
+)]
+const fn timeout_millis(timeout: Duration) -> u64 {
+    timeout.as_millis() as u64
 }
 
 fn signal_process_group_kill(pgid: u32) {
@@ -1297,28 +1339,36 @@ async fn run_reader_loop<R>(
     let fault = loop {
         match read_lsp_frame(&mut buf_reader, max_header_bytes, max_frame_bytes).await {
             Ok(Some(msg)) => {
-                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                let has_id = msg.get("id").is_some_and(|id| !id.is_null());
                 let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
 
                 match (has_id, method) {
                     // Server -> Client request: respond with `result: null` so server never deadlocks.
                     (true, Some(_server_method)) => {
-                        let req_id = msg["id"].clone();
+                        let req_id = msg.get("id").cloned();
                         let reply = json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "result": Value::Null,
                         });
-                        if let Some(ref mut w) = *writer.lock().await {
-                            let _ = write_lsp_frame(w, &reply, max_frame_bytes).await;
+                        if let Some(ref mut sink) = *writer.lock().await {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort reply; a broken transport surfaces through the reader"
+                            )]
+                            let _ = write_lsp_frame(sink, &reply, max_frame_bytes).await;
                         }
                     }
 
                     // Server -> Client response to a pending client request.
                     (true, None) => {
-                        if let Some(id_num) = parse_jsonrpc_u64_id(&msg["id"]) {
+                        if let Some(id_num) = msg.get("id").and_then(parse_jsonrpc_u64_id) {
                             if let Some(tx) = state.pending.lock().await.remove(&id_num) {
-                                let outcome = extract_jsonrpc_outcome(msg);
+                                let outcome = extract_jsonrpc_outcome(&msg);
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the requester may have timed out and dropped the receiver"
+                                )]
                                 let _ = tx.send(outcome);
                             }
                         }
@@ -1368,17 +1418,22 @@ async fn run_reader_loop<R>(
         .map(|(_, tx)| tx)
         .collect();
     for tx in drained {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the requester may have timed out and dropped the receiver"
+        )]
         let _ = tx.send(Err(fault.to_error()));
     }
     state.diagnostics_notify.notify_waiters();
 }
 
-fn parse_jsonrpc_u64_id(v: &Value) -> Option<u64> {
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+fn parse_jsonrpc_u64_id(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
 }
 
-fn extract_jsonrpc_outcome(msg: Value) -> Result<Value, LspError> {
+fn extract_jsonrpc_outcome(msg: &Value) -> Result<Value, LspError> {
     if let Some(err_obj) = msg.get("error") {
         if !err_obj.is_null() {
             let code = err_obj
@@ -1405,22 +1460,22 @@ fn extract_hover_contents(contents: Option<&Value>) -> String {
     let Some(val) = contents else {
         return String::new();
     };
-    if let Some(s) = val.as_str() {
-        return s.to_owned();
+    if let Some(text) = val.as_str() {
+        return text.to_owned();
     }
     if let Some(obj) = val.as_object() {
-        if let Some(v) = obj.get("value").and_then(Value::as_str) {
+        if let Some(value) = obj.get("value").and_then(Value::as_str) {
             if let Some(lang) = obj.get("language").and_then(Value::as_str) {
-                return format!("```{lang}\n{v}\n```");
+                return format!("```{lang}\n{value}\n```");
             }
-            return v.to_owned();
+            return value.to_owned();
         }
     }
     if let Some(arr) = val.as_array() {
         let parts: Vec<String> = arr
             .iter()
             .map(|item| extract_hover_contents(Some(item)))
-            .filter(|s| !s.is_empty())
+            .filter(|part| !part.is_empty())
             .collect();
         return parts.join("\n\n");
     }

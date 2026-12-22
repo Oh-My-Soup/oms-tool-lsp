@@ -14,8 +14,9 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Encode a JSON value as a complete `Content-Length: <N>\r\n\r\n<UTF-8 JSON>` frame.
 pub fn encode_lsp_frame(message: &Value, max_frame_bytes: usize) -> Result<Vec<u8>, LspError> {
-    let body = serde_json::to_vec(message)
-        .map_err(|e| LspError::Framing(format!("failed serializing JSON-RPC payload: {e}")))?;
+    let body = serde_json::to_vec(message).map_err(|error| {
+        LspError::Framing(format!("failed serializing JSON-RPC payload: {error}"))
+    })?;
     if body.len() > max_frame_bytes {
         return Err(LspError::FrameTooLarge {
             content_length: body.len() as u64,
@@ -42,11 +43,11 @@ where
     writer
         .write_all(&frame)
         .await
-        .map_err(|e| LspError::Io(format!("failed writing LSP frame: {e}")))?;
+        .map_err(|error| LspError::Io(format!("failed writing LSP frame: {error}")))?;
     writer
         .flush()
         .await
-        .map_err(|e| LspError::Io(format!("failed flushing LSP frame: {e}")))?;
+        .map_err(|error| LspError::Io(format!("failed flushing LSP frame: {error}")))?;
     Ok(())
 }
 
@@ -68,7 +69,7 @@ where
     };
 
     let header_str = std::str::from_utf8(&header_bytes)
-        .map_err(|e| LspError::Framing(format!("non-UTF-8 LSP header block: {e}")))?;
+        .map_err(|error| LspError::Framing(format!("non-UTF-8 LSP header block: {error}")))?;
 
     let content_length = parse_content_length(header_str)?;
 
@@ -86,14 +87,15 @@ where
     })?;
 
     let mut body = vec![0u8; body_len];
-    reader.read_exact(&mut body).await.map_err(|e| {
+    reader.read_exact(&mut body).await.map_err(|error| {
         LspError::TransportClosed(format!(
-            "EOF or I/O error while reading {body_len}-byte LSP body: {e}"
+            "EOF or I/O error while reading {body_len}-byte LSP body: {error}"
         ))
     })?;
 
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|e| LspError::Framing(format!("invalid UTF-8 JSON in LSP frame body: {e}")))?;
+    let value: Value = serde_json::from_slice(&body).map_err(|error| {
+        LspError::Framing(format!("invalid UTF-8 JSON in LSP frame body: {error}"))
+    })?;
     Ok(Some(value))
 }
 
@@ -111,7 +113,7 @@ where
         let available = reader
             .fill_buf()
             .await
-            .map_err(|e| LspError::Io(format!("failed reading LSP stdout: {e}")))?;
+            .map_err(|error| LspError::Io(format!("failed reading LSP stdout: {error}")))?;
 
         if available.is_empty() {
             if buf.is_empty() {
@@ -128,7 +130,7 @@ where
                 return Err(LspError::HeaderTooLarge { max_header_bytes });
             }
             buf.push(byte);
-            if buf.len() >= 4 && buf[buf.len() - 4..] == *b"\r\n\r\n" {
+            if buf.ends_with(b"\r\n\r\n") {
                 reader.consume(idx + 1);
                 buf.truncate(buf.len() - 4);
                 return Ok(Some(buf));
@@ -162,7 +164,7 @@ pub fn parse_content_length(header_block: &str) -> Result<u64, LspError> {
                 ));
             }
             let digits = value.trim();
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(LspError::Framing(format!(
                     "invalid Content-Length value `{digits}`"
                 )));

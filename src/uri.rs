@@ -93,11 +93,11 @@ impl WorkspaceRoot {
                 reason: "only `file://` URIs are permitted".to_owned(),
             });
         } else {
-            let p = Path::new(trimmed);
-            if p.is_absolute() {
-                normalize_lexical_no_parent(p, raw_uri_or_path)?
+            let path = Path::new(trimmed);
+            if path.is_absolute() {
+                normalize_lexical_no_parent(path, raw_uri_or_path)?
             } else {
-                let rel_checked = normalize_relative_no_parent(p, raw_uri_or_path)?;
+                let rel_checked = normalize_relative_no_parent(path, raw_uri_or_path)?;
                 self.lexical_root.join(rel_checked)
             }
         };
@@ -227,13 +227,13 @@ pub fn path_to_file_uri(path: &Path) -> String {
     if !raw.starts_with('/') {
         out.push('/');
     }
-    for &b in raw.as_bytes() {
-        if is_uri_path_unreserved(b) || b == b'/' {
-            out.push(char::from(b));
+    for &byte in raw.as_bytes() {
+        if is_uri_path_unreserved(byte) || byte == b'/' {
+            out.push(char::from(byte));
         } else {
             out.push('%');
-            out.push(hex_upper(b >> 4));
-            out.push(hex_upper(b & 0x0f));
+            out.push(hex_upper(byte >> 4));
+            out.push(hex_upper(byte & 0x0f));
         }
     }
     out
@@ -262,8 +262,11 @@ fn parse_file_uri_body(full_uri: &str, after_scheme: &str) -> Result<PathBuf, Ls
 
     let raw_path_part = if after_scheme.starts_with('/') {
         after_scheme
-    } else if after_scheme.starts_with("localhost/") {
-        &after_scheme["localhost".len()..]
+    } else if let Some(local_path) = after_scheme
+        .strip_prefix("localhost")
+        .filter(|rest| rest.starts_with('/'))
+    {
+        local_path
     } else {
         return Err(LspError::OutsideWorkspace {
             target: full_uri.to_owned(),
@@ -367,13 +370,13 @@ fn verify_no_symlink_escape(
     label: &str,
 ) -> Result<(), LspError> {
     let mut cursor: Option<&Path> = Some(candidate);
-    while let Some(p) = cursor {
-        if p == effective_root || p == canonical_root {
+    while let Some(current) = cursor {
+        if current == effective_root || current == canonical_root {
             break;
         }
-        match std::fs::symlink_metadata(p) {
+        match std::fs::symlink_metadata(current) {
             Ok(meta) => {
-                let canon = std::fs::canonicalize(p).map_err(|e| {
+                let canon = std::fs::canonicalize(current).map_err(|error| {
                     let kind = if meta.file_type().is_symlink() {
                         "dangling or unresolvable symlink"
                     } else {
@@ -381,7 +384,7 @@ fn verify_no_symlink_escape(
                     };
                     LspError::OutsideWorkspace {
                         target: label.to_owned(),
-                        reason: format!("{kind} `{}`: {e}", p.display()),
+                        reason: format!("{kind} `{}`: {error}", current.display()),
                     }
                 })?;
                 if !canon.starts_with(canonical_root) {
@@ -389,7 +392,7 @@ fn verify_no_symlink_escape(
                         target: label.to_owned(),
                         reason: format!(
                             "symlink escapes workspace root (`{}` -> `{}`)",
-                            p.display(),
+                            current.display(),
                             canon.display()
                         ),
                     });
@@ -399,11 +402,11 @@ fn verify_no_symlink_escape(
             Err(err) => {
                 return Err(LspError::OutsideWorkspace {
                     target: label.to_owned(),
-                    reason: format!("failed inspecting path `{}`: {err}", p.display()),
+                    reason: format!("failed inspecting path `{}`: {err}", current.display()),
                 });
             }
         }
-        cursor = p.parent();
+        cursor = current.parent();
     }
     Ok(())
 }
@@ -415,15 +418,15 @@ fn resolve_canonical_with_tail(
 ) -> Result<PathBuf, LspError> {
     let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor: Option<&Path> = Some(candidate);
-    while let Some(p) = cursor {
-        match std::fs::symlink_metadata(p) {
+    while let Some(current) = cursor {
+        match std::fs::symlink_metadata(current) {
             Ok(_) => {
                 let mut canon =
-                    std::fs::canonicalize(p).map_err(|e| LspError::OutsideWorkspace {
+                    std::fs::canonicalize(current).map_err(|error| LspError::OutsideWorkspace {
                         target: label.to_owned(),
                         reason: format!(
-                            "failed canonicalizing `{}` (possible dangling symlink): {e}",
-                            p.display()
+                            "failed canonicalizing `{}` (possible dangling symlink): {error}",
+                            current.display()
                         ),
                     })?;
                 if !canon.starts_with(canonical_root) {
@@ -431,7 +434,7 @@ fn resolve_canonical_with_tail(
                         target: label.to_owned(),
                         reason: format!(
                             "symlink escapes workspace root (`{}` -> `{}`)",
-                            p.display(),
+                            current.display(),
                             canon.display()
                         ),
                     });
@@ -442,15 +445,15 @@ fn resolve_canonical_with_tail(
                 return Ok(canon);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(name) = p.file_name() {
+                if let Some(name) = current.file_name() {
                     missing_segments.push(name.to_os_string());
                 }
-                cursor = p.parent();
+                cursor = current.parent();
             }
             Err(err) => {
                 return Err(LspError::OutsideWorkspace {
                     target: label.to_owned(),
-                    reason: format!("failed inspecting `{}`: {err}", p.display()),
+                    reason: format!("failed inspecting `{}`: {err}", current.display()),
                 });
             }
         }
@@ -461,48 +464,47 @@ fn resolve_canonical_with_tail(
 fn components_to_slash_string(rel: &Path) -> String {
     let mut parts = Vec::new();
     for comp in rel.components() {
-        if let Component::Normal(s) = comp {
-            parts.push(s.to_string_lossy().into_owned());
+        if let Component::Normal(segment) = comp {
+            parts.push(segment.to_string_lossy().into_owned());
         }
     }
     parts.join("/")
 }
 
 fn percent_decode_utf8(input: &str, label: &str) -> Result<String, LspError> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
+    let mut remaining = input.as_bytes();
+    let mut out = Vec::with_capacity(remaining.len());
+    while let Some((&byte, tail)) = remaining.split_first() {
+        if byte == b'%' {
+            let [high, low, after @ ..] = tail else {
                 return Err(LspError::OutsideWorkspace {
                     target: label.to_owned(),
                     reason: "truncated percent-encoding in file:// URI".to_owned(),
                 });
-            }
-            let hi = from_hex(bytes[i + 1]).ok_or_else(|| LspError::OutsideWorkspace {
+            };
+            let hi = from_hex(*high).ok_or_else(|| LspError::OutsideWorkspace {
                 target: label.to_owned(),
                 reason: "invalid hex digit in percent-encoded file:// URI".to_owned(),
             })?;
-            let lo = from_hex(bytes[i + 2]).ok_or_else(|| LspError::OutsideWorkspace {
+            let lo = from_hex(*low).ok_or_else(|| LspError::OutsideWorkspace {
                 target: label.to_owned(),
                 reason: "invalid hex digit in percent-encoded file:// URI".to_owned(),
             })?;
             out.push((hi << 4) | lo);
-            i += 3;
+            remaining = after;
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(byte);
+            remaining = tail;
         }
     }
-    String::from_utf8(out).map_err(|e| LspError::OutsideWorkspace {
+    String::from_utf8(out).map_err(|error| LspError::OutsideWorkspace {
         target: label.to_owned(),
-        reason: format!("non-UTF-8 percent-decoded path: {e}"),
+        reason: format!("non-UTF-8 percent-decoded path: {error}"),
     })
 }
 
-const fn is_uri_path_unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':')
+const fn is_uri_path_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':')
 }
 
 const fn hex_upper(nibble: u8) -> char {
@@ -512,11 +514,11 @@ const fn hex_upper(nibble: u8) -> char {
     }
 }
 
-const fn from_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+const fn from_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
@@ -525,7 +527,7 @@ const fn from_hex(b: u8) -> Option<u8> {
 pub fn infer_language_id(path: &Path) -> &'static str {
     match path
         .extension()
-        .and_then(|e| e.to_str())
+        .and_then(|ext| ext.to_str())
         .unwrap_or_default()
     {
         "rs" => "rust",

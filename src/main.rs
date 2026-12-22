@@ -5,6 +5,7 @@
 //! Landlock/seccomp handshake smoke-tests and `oms-runtime` `ConfinedRpc` work out of the box.
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "command line output")]
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -71,12 +72,12 @@ where
                 .ok_or_else(|| "missing value for --timeout-ms".to_owned())?;
             timeout_ms = Some(
                 val.parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --timeout-ms `{val}`: {error}"))?,
             );
         } else if let Some(val) = arg.strip_prefix("--timeout-ms=") {
             timeout_ms = Some(
                 val.parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --timeout-ms `{val}`: {error}"))?,
             );
         } else if arg == "--max-frame-bytes" {
             let val = iter
@@ -84,12 +85,12 @@ where
                 .ok_or_else(|| "missing value for --max-frame-bytes".to_owned())?;
             max_frame_bytes = Some(
                 val.parse::<usize>()
-                    .map_err(|e| format!("invalid --max-frame-bytes `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --max-frame-bytes `{val}`: {error}"))?,
             );
         } else if let Some(val) = arg.strip_prefix("--max-frame-bytes=") {
             max_frame_bytes = Some(
                 val.parse::<usize>()
-                    .map_err(|e| format!("invalid --max-frame-bytes `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --max-frame-bytes `{val}`: {error}"))?,
             );
         } else if arg == "--confined" {
             confined = true;
@@ -116,7 +117,7 @@ where
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -125,7 +126,7 @@ fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(options) => options,
         Err(msg) => {
             eprintln!("oms-tool-lsp: {msg}");
             return ExitCode::from(2);

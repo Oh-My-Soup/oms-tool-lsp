@@ -297,6 +297,10 @@ impl LspServerPrincipal {
         if self.is_revoked() {
             drop(guard);
             if let Some(mut child) = child_slot.lock().await.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the caller gets `Revoked` either way"
+                )]
                 let _ = child.kill_tree().await;
             }
             return Err(LspError::Revoked {
@@ -318,8 +322,8 @@ impl LspServerPrincipal {
         let mut statuses = Vec::with_capacity(slots.len());
         for slot in slots {
             if let Some(mut child) = slot.lock().await.take() {
-                let status = child.kill_tree().await.map_err(|e| {
-                    LspError::Io(format!("kill_tree failed during LSP revocation: {e}"))
+                let status = child.kill_tree().await.map_err(|error| {
+                    LspError::Io(format!("kill_tree failed during LSP revocation: {error}"))
                 })?;
                 statuses.push(status);
             }

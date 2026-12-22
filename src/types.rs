@@ -193,7 +193,7 @@ impl DiagnosticsLedger {
                 DiagnosticSeverity::Hint => hint_count += 1,
             }
             let id_key = diag.identity_key();
-            let is_new = prev_seen.is_none_or(|s| !s.contains(&id_key));
+            let is_new = prev_seen.is_none_or(|seen| !seen.contains(&id_key));
             next_seen.insert(id_key);
             if is_new {
                 fresh_messages.push(diag.format_line(&relative_path));
@@ -463,9 +463,9 @@ impl WorkspaceEditProposal {
                         )
                     })?;
                     let raw_edits: Vec<TextEdit> =
-                        serde_json::from_value(edits_val).map_err(|e| {
+                        serde_json::from_value(edits_val).map_err(|error| {
                             LspError::InvalidWorkspaceEdit(format!(
-                                "invalid TextEdit in TextDocumentEdit: {e}"
+                                "invalid TextEdit in TextDocumentEdit: {error}"
                             ))
                         })?;
                     let sorted_edits = sort_and_validate_text_edits(raw_edits)?;
@@ -544,11 +544,12 @@ pub fn sort_and_validate_text_edits(edits: Vec<TextEdit>) -> Result<Vec<TextEdit
     }
 
     let mut indexed: Vec<(usize, TextEdit)> = edits.into_iter().enumerate().collect();
-    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
-        b.range
+    indexed.sort_by(|(index_a, left), (index_b, right)| {
+        right
+            .range
             .start
-            .cmp(&a.range.start)
-            .then_with(|| idx_b.cmp(idx_a))
+            .cmp(&left.range.start)
+            .then_with(|| index_b.cmp(index_a))
     });
 
     let mut unique: Vec<TextEdit> = Vec::with_capacity(indexed.len());
@@ -563,9 +564,7 @@ pub fn sort_and_validate_text_edits(edits: Vec<TextEdit>) -> Result<Vec<TextEdit
     }
 
     // In reverse-sorted order, each earlier edit (`unique[i + 1]`) must have `end <= later.start`.
-    for pair in unique.windows(2) {
-        let later = &pair[0];
-        let earlier = &pair[1];
+    for (later, earlier) in unique.iter().zip(unique.iter().skip(1)) {
         if earlier.range.end > later.range.start {
             return Err(LspError::InvalidWorkspaceEdit(format!(
                 "overlapping LSP edits: {}:{}..{}:{} conflicts with {}:{}..{}:{}",
