@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::LspMuxClient;
+use super::{Handshake, LspMuxClient};
 use crate::{
     error::LspError,
     types::{Diagnostic, FileDiagnosticsSnapshot},
@@ -60,12 +60,10 @@ impl LspMuxClient {
     ) -> Result<Vec<FileDiagnosticsSnapshot>, LspError> {
         if let Some(target) = uri_or_path {
             let contained = self.workspace.resolve_contained(target)?;
-            let supports_pull = self
-                .init_state
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|init| init.supports_pull_diagnostics);
+            let supports_pull = matches!(
+                &*self.handshake.lock().await,
+                Handshake::Done(info) if info.supports_pull_diagnostics
+            );
 
             if supports_pull {
                 if let Ok(resp) = self

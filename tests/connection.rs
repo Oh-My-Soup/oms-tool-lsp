@@ -62,6 +62,59 @@ impl FakeServer {
             .await
             .expect("the client reads");
     }
+
+    /// Answer the next message, which must be the request `method`, with `answer`: an object with
+    /// `result` or `error`.
+    async fn answer(&mut self, method: &str, mut answer: Value) {
+        let request = self.next_message().await.expect("a request");
+        assert_eq!(request["method"], method);
+        answer["jsonrpc"] = "2.0".into();
+        answer["id"] = request["id"].clone();
+        self.send(answer).await;
+    }
+
+    /// Take part in the handshake.
+    async fn start(&mut self, capabilities: Value) {
+        self.answer(
+            "initialize",
+            json!({ "result": { "capabilities": capabilities } }),
+        )
+        .await;
+        let initialized = self.next_message().await.expect("a notification");
+        assert_eq!(initialized["method"], "initialized");
+    }
+}
+
+#[tokio::test]
+async fn calls_at_the_same_time_share_one_handshake() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let (first, second, ()) = tokio::join!(
+        client.initialize(),
+        client.initialize(),
+        server.start(json!({})),
+    );
+    first.expect("first");
+    second.expect("second");
+    drop(client);
+    assert_eq!(server.next_message().await, None, "only one handshake");
+}
+
+#[tokio::test]
+async fn a_handshake_is_not_repeated_after_it_was_cancelled() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    timeout(Duration::ZERO, client.initialize())
+        .await
+        .expect_err("nobody answers yet");
+    let again = timeout(DEADLINE, client.initialize())
+        .await
+        .expect("it must not wait for a server that has another state");
+    assert!(
+        matches!(&again, Err(LspError::TransportClosed(_))),
+        "{again:?}"
+    );
+    drop(client);
+    server.next_message().await.expect("the first handshake");
+    assert_eq!(server.next_message().await, None);
 }
 
 #[tokio::test]

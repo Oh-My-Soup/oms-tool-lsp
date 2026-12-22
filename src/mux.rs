@@ -116,6 +116,15 @@ enum SupervisedProcess {
     ExternalStreams,
 }
 
+/// How far the handshake with the server has come.
+enum Handshake {
+    NotStarted,
+    /// It was interrupted, so nobody knows what the server has received. A server takes `initialize`
+    /// only once, so this one cannot be used any more.
+    Interrupted,
+    Done(LspInitializeResult),
+}
+
 /// Full-duplex LSP 3.17 `Content-Length` JSON-RPC 2.0 multiplexer with writethrough
 /// document tracking, live [`DiagnosticsLedger`], and process tree supervision.
 pub struct LspMuxClient {
@@ -124,7 +133,8 @@ pub struct LspMuxClient {
     config: LspClientConfig,
     connection: Arc<Connection>,
     open_docs: Mutex<BTreeMap<String, OpenDocumentState>>,
-    init_state: Mutex<Option<LspInitializeResult>>,
+    /// Held during the handshake, so that calls at the same time wait for one.
+    handshake: Mutex<Handshake>,
     shut_down: AtomicBool,
     pid: Option<u32>,
     process: SupervisedProcess,
@@ -287,7 +297,7 @@ impl LspMuxClient {
             config,
             connection,
             open_docs: Mutex::new(BTreeMap::new()),
-            init_state: Mutex::new(None),
+            handshake: Mutex::new(Handshake::NotStarted),
             shut_down: AtomicBool::new(false),
             pid,
             process,
@@ -323,9 +333,13 @@ impl LspMuxClient {
     }
 
     /// Whether the client can still send requests: it was not shut down or revoked, the server has
-    /// not closed the connection, and no message was interrupted.
+    /// not closed the connection, and no message or handshake was interrupted.
     pub(crate) fn is_usable(&self) -> bool {
-        self.check_ready_for_io().is_ok() && self.connection.is_open()
+        let is_interrupted = self
+            .handshake
+            .try_lock()
+            .is_ok_and(|handshake| matches!(*handshake, Handshake::Interrupted));
+        self.check_ready_for_io().is_ok() && self.connection.is_open() && !is_interrupted
     }
 
     /// Send a JSON-RPC 2.0 notification (`no id`) to the language server.
@@ -351,10 +365,29 @@ impl LspMuxClient {
 
     /// 1. `initialize`: Complete LSP `initialize` -> `initialized` handshake (idempotent).
     pub async fn initialize(&self) -> Result<LspInitializeResult, LspError> {
-        if let Some(existing) = self.init_state.lock().await.clone() {
-            return Ok(existing);
+        let mut handshake = self.handshake.lock().await;
+        match &*handshake {
+            Handshake::Done(existing) => return Ok(existing.clone()),
+            Handshake::Interrupted => {
+                return Err(LspError::TransportClosed(
+                    "the start of the language server was interrupted".to_owned(),
+                ));
+            }
+            Handshake::NotStarted => {}
         }
+        // It stays so if this call is cancelled.
+        *handshake = Handshake::Interrupted;
+        let result = self.perform_handshake().await;
+        match &result {
+            Ok(info) => *handshake = Handshake::Done(info.clone()),
+            // The server refused, so it can be asked again.
+            Err(LspError::ServerRpc { .. }) => *handshake = Handshake::NotStarted,
+            Err(_) => {}
+        }
+        result
+    }
 
+    async fn perform_handshake(&self) -> Result<LspInitializeResult, LspError> {
         let root_uri = self.workspace.root_uri();
         let ws_name = self.workspace.as_path().file_name().map_or_else(
             || "workspace".to_owned(),
@@ -436,14 +469,12 @@ impl LspMuxClient {
 
         self.send_notification("initialized", json!({})).await?;
 
-        let init_res = LspInitializeResult {
+        Ok(LspInitializeResult {
             server_name,
             server_version,
             capabilities,
             supports_pull_diagnostics,
-        };
-        *self.init_state.lock().await = Some(init_res.clone());
-        Ok(init_res)
+        })
     }
 
     /// 12. `shutdown`: Send LSP `shutdown` request + `exit` notification, close stdin,
