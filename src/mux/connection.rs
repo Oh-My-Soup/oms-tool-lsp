@@ -13,7 +13,11 @@ use std::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
-    sync::{Notify, mpsc, oneshot},
+    sync::{
+        Notify,
+        mpsc::{self, error::SendTimeoutError},
+        oneshot,
+    },
 };
 
 use crate::{
@@ -26,6 +30,9 @@ use crate::{
 /// Answers to requests of the server that may wait to be sent. While there are more, nothing is read
 /// from the server.
 const MAX_QUEUED_REPLIES: usize = 64;
+
+/// Messages of calls that may wait to be written. Further calls wait until there is room.
+const MAX_QUEUED_MESSAGES: usize = 64;
 
 /// How long the server may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After that
 /// it counts as one that does not read its input. Many requests at once are no fault.
@@ -85,30 +92,65 @@ impl ConnectionFault {
     }
 }
 
-/// The input of the server.
-struct FrameWriter {
-    /// Taken for the time of a write. If the write is dropped or fails, half a frame may be in the
-    /// pipe, and the pipe is closed instead of put back.
-    pipe: tokio::sync::Mutex<Option<BoxAsyncWrite>>,
-    max_frame_bytes: usize,
+/// A message for the server. It is written to its end even if the call that sent it is cancelled,
+/// because the server would take the next message for the rest of it.
+pub(super) struct Outgoing {
+    frame: Vec<u8>,
+    /// How long the server may take to read it.
+    timeout: Duration,
+    /// Told when all of it was written. Dropped if the pipe is closed before that.
+    written: oneshot::Sender<()>,
 }
 
-impl FrameWriter {
-    async fn send(&self, message: &Value) -> Result<(), LspError> {
-        let frame = encode_lsp_frame(message, self.max_frame_bytes)?;
-        let mut slot = self.pipe.lock().await;
-        let mut pipe = slot
-            .take()
-            .ok_or_else(|| LspError::TransportClosed("LSP stdin pipe is closed".to_owned()))?;
-        write_encoded_frame(&mut pipe, &frame).await?;
-        *slot = Some(pipe);
-        Ok(())
+/// A message that will be written, whether somebody waits for that or not.
+pub(super) struct QueuedMessage {
+    written: oneshot::Receiver<()>,
+}
+
+impl QueuedMessage {
+    pub(super) async fn written(self, method: &str, timeout: Duration) -> Result<(), LspError> {
+        match tokio::time::timeout(timeout, self.written).await {
+            Ok(written) => written.map_err(|_closed| pipe_closed()),
+            Err(_elapsed) => Err(timeout_error(method, timeout)),
+        }
     }
+}
+
+/// Write messages and replies one after the other. This ends, and closes the pipe, if one of them
+/// cannot be written completely.
+async fn write_messages(
+    mut pipe: BoxAsyncWrite,
+    mut messages: mpsc::Receiver<Outgoing>,
+    mut replies: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), LspError> {
+    loop {
+        tokio::select! {
+            Some(frame) = replies.recv() => write_encoded_frame(&mut pipe, &frame).await?,
+            Some(message) = messages.recv() => {
+                let write = write_encoded_frame(&mut pipe, &message.frame);
+                tokio::time::timeout(message.timeout, write)
+                    .await
+                    .map_err(|_elapsed| pipe_closed())??;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the call may have been cancelled, and then nobody waits for this"
+                )]
+                let _ = message.written.send(());
+            }
+            else => return Ok(()),
+        }
+    }
+}
+
+fn pipe_closed() -> LspError {
+    LspError::TransportClosed("LSP stdin pipe is closed".to_owned())
 }
 
 pub(super) struct Connection {
     workspace: WorkspaceRoot,
-    writer: FrameWriter,
+    /// Read by [`write_messages`]. Closed together with the pipe.
+    messages: mpsc::Sender<Outgoing>,
+    max_frame_bytes: usize,
     /// The requests without an answer, by their ID.
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
     pub(super) ledger: tokio::sync::Mutex<DiagnosticsLedger>,
@@ -120,23 +162,23 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    /// The connection, and the messages that [`Self::run`] has to write.
     pub(super) fn new(
         workspace: WorkspaceRoot,
-        writer: BoxAsyncWrite,
         max_frame_bytes: usize,
-    ) -> Self {
-        Self {
+    ) -> (Self, mpsc::Receiver<Outgoing>) {
+        let (messages, queued_messages) = mpsc::channel(MAX_QUEUED_MESSAGES);
+        let connection = Self {
             workspace,
-            writer: FrameWriter {
-                pipe: tokio::sync::Mutex::new(Some(writer)),
-                max_frame_bytes,
-            },
+            messages,
+            max_frame_bytes,
             pending: Mutex::new(HashMap::new()),
             ledger: tokio::sync::Mutex::new(DiagnosticsLedger::new()),
             changed: Notify::new(),
             fault: OnceLock::new(),
             next_id: AtomicU64::new(1),
-        }
+        };
+        (connection, queued_messages)
     }
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Answer>>> {
@@ -152,10 +194,44 @@ impl Connection {
             .map_or(Ok(()), |fault| Err(fault.to_error()))
     }
 
-    /// Whether messages can still be sent. A pipe that another call uses counts as open.
+    /// Whether messages can still be sent.
     pub(super) fn is_open(&self) -> bool {
-        let is_pipe_closed = self.writer.pipe.try_lock().is_ok_and(|pipe| pipe.is_none());
-        self.fault.get().is_none() && !is_pipe_closed
+        self.fault.get().is_none() && !self.messages.is_closed()
+    }
+
+    /// Put a message in line. If this is cancelled, it is not sent at all.
+    async fn queue(
+        &self,
+        method: &str,
+        message: &Value,
+        timeout: Duration,
+    ) -> Result<QueuedMessage, LspError> {
+        let (sender, written) = oneshot::channel();
+        let outgoing = Outgoing {
+            frame: encode_lsp_frame(message, self.max_frame_bytes)?,
+            timeout,
+            written: sender,
+        };
+        match tokio::time::timeout(timeout, self.messages.send(outgoing)).await {
+            Ok(Ok(())) => Ok(QueuedMessage { written }),
+            Ok(Err(_closed)) => Err(pipe_closed()),
+            Err(_elapsed) => Err(timeout_error(method, timeout)),
+        }
+    }
+
+    pub(super) async fn queue_notification(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<QueuedMessage, LspError> {
+        self.check_open()?;
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.queue(method, &message, timeout).await
     }
 
     pub(super) async fn notify(
@@ -164,15 +240,10 @@ impl Connection {
         params: Value,
         timeout: Duration,
     ) -> Result<(), LspError> {
-        self.check_open()?;
-        let message = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        tokio::time::timeout(timeout, self.writer.send(&message))
+        self.queue_notification(method, params, timeout)
+            .await?
+            .written(method, timeout)
             .await
-            .unwrap_or_else(|_elapsed| Err(timeout_error(method, timeout)))
     }
 
     /// Send a request and wait for its answer. `timeout` counts for sending it, and again for its
@@ -194,9 +265,10 @@ impl Connection {
             "method": method,
             "params": params,
         });
-        tokio::time::timeout(timeout, self.writer.send(&message))
-            .await
-            .unwrap_or_else(|_elapsed| Err(timeout_error(method, timeout)))?;
+        self.queue(method, &message, timeout)
+            .await?
+            .written(method, timeout)
+            .await?;
 
         match tokio::time::timeout(timeout, answer).await {
             Ok(Ok(answer)) => answer,
@@ -208,41 +280,44 @@ impl Connection {
     }
 
     /// Exchange messages with the server until it closes its output or breaks the protocol.
-    pub(super) async fn run<R>(self: Arc<Self>, reader: R, max_header_bytes: usize)
-    where
+    pub(super) async fn run<R>(
+        self: Arc<Self>,
+        reader: R,
+        max_header_bytes: usize,
+        writer: BoxAsyncWrite,
+        messages: mpsc::Receiver<Outgoing>,
+    ) where
         R: AsyncRead + Unpin,
     {
-        let (replies, mut queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
+        let (replies, queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
         let receive = async {
             let fault = self.read_messages(reader, max_header_bytes, replies).await;
             self.end(fault);
         };
         // The server may write a lot before it reads its input again. If the reader wrote the
         // replies itself, both sides could wait for each other.
-        let reply = async {
-            while let Some(message) = queued_replies.recv().await {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "a broken connection also ends the reader, which reports it"
-                )]
-                let _ = self.writer.send(&message).await;
-            }
+        let write = async {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the calls see the closed pipe, and the next one starts a new server"
+            )]
+            let _ = write_messages(writer, messages, queued_replies).await;
         };
-        tokio::join!(receive, reply);
+        tokio::join!(receive, write);
     }
 
     async fn read_messages<R>(
         &self,
         reader: R,
         max_header_bytes: usize,
-        replies: mpsc::Sender<Value>,
+        replies: mpsc::Sender<Vec<u8>>,
     ) -> ConnectionFault
     where
         R: AsyncRead + Unpin,
     {
         let mut reader = BufReader::new(reader);
         loop {
-            let frame = read_lsp_frame(&mut reader, max_header_bytes, self.writer.max_frame_bytes);
+            let frame = read_lsp_frame(&mut reader, max_header_bytes, self.max_frame_bytes);
             let mut message = match frame.await {
                 Ok(Some(message)) => message,
                 Ok(None) => {
@@ -256,8 +331,12 @@ impl Connection {
                 // Server -> Client request: respond with `result: null` so server never deadlocks.
                 (Some(id), Some(_)) => {
                     let reply = json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
-                    let queued = replies.send_timeout(reply, FULL_QUEUE_TIMEOUT).await;
-                    if queued.is_err() {
+                    let frame = match encode_lsp_frame(&reply, self.max_frame_bytes) {
+                        Ok(frame) => frame,
+                        Err(error) => return ConnectionFault::from_error(&error),
+                    };
+                    let queued = replies.send_timeout(frame, FULL_QUEUE_TIMEOUT).await;
+                    if let Err(SendTimeoutError::Timeout(_)) = queued {
                         return ConnectionFault::Framing(format!(
                             "the server sent more than {MAX_QUEUED_REPLIES} requests without reading the answers"
                         ));
@@ -306,11 +385,6 @@ impl Connection {
             answer_request(sender, Err(fault.to_error()));
         }
         self.changed.notify_waiters();
-    }
-
-    /// Close the input of the server.
-    pub(super) async fn close_writer(&self) {
-        drop(self.writer.pipe.lock().await.take());
     }
 }
 

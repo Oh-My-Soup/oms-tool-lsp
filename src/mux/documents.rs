@@ -1,9 +1,9 @@
 //! Open documents: what the server was told about them, and their versions.
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::LspMuxClient;
+use super::{LspMuxClient, connection::QueuedMessage};
 use crate::{error::LspError, uri::infer_language_id};
 
 /// The protocol counts versions with 32 bits. Servers end or ignore the change if one is larger.
@@ -51,22 +51,26 @@ impl LspMuxClient {
             language_id,
             text,
         };
-        match previous {
+        let queued = match previous {
             Some(open) if open.language_id == document.language_id => {
-                self.send_change(&document).await?;
+                self.queue_change(&document).await?
             }
             Some(_) => {
-                self.send_notification(
+                self.queue_notification(
                     "textDocument/didClose",
                     json!({ "textDocument": { "uri": document.uri } }),
                 )
                 .await?;
                 docs.remove(&document.uri);
-                self.send_open(&document).await?;
+                self.queue_open(&document).await?
             }
-            None => self.send_open(&document).await?,
-        }
+            None => self.queue_open(&document).await?,
+        };
         docs.insert(document.uri.clone(), document.clone());
+        drop(docs);
+        queued
+            .written("textDocument/didOpen", self.config.request_timeout)
+            .await?;
         Ok(document)
     }
 
@@ -99,17 +103,32 @@ impl LspMuxClient {
             relative_path: contained.relative_path,
             text: new_text,
         };
-        if previous.is_some() {
-            self.send_change(&document).await?;
+        let queued = if previous.is_some() {
+            self.queue_change(&document).await?
         } else {
-            self.send_open(&document).await?;
-        }
+            self.queue_open(&document).await?
+        };
         docs.insert(document.uri.clone(), document.clone());
+        drop(docs);
+        queued
+            .written("textDocument/didChange", self.config.request_timeout)
+            .await?;
         Ok(document)
     }
 
-    async fn send_open(&self, document: &OpenDocumentState) -> Result<(), LspError> {
-        self.send_notification(
+    async fn queue_notification(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<QueuedMessage, LspError> {
+        self.check_ready_for_io()?;
+        self.connection
+            .queue_notification(method, params, self.config.request_timeout)
+            .await
+    }
+
+    async fn queue_open(&self, document: &OpenDocumentState) -> Result<QueuedMessage, LspError> {
+        self.queue_notification(
             "textDocument/didOpen",
             json!({
                 "textDocument": {
@@ -123,8 +142,8 @@ impl LspMuxClient {
         .await
     }
 
-    async fn send_change(&self, document: &OpenDocumentState) -> Result<(), LspError> {
-        self.send_notification(
+    async fn queue_change(&self, document: &OpenDocumentState) -> Result<QueuedMessage, LspError> {
+        self.queue_notification(
             "textDocument/didChange",
             json!({
                 "textDocument": {

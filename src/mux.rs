@@ -132,7 +132,8 @@ pub struct LspMuxClient {
     principal: Option<Arc<LspServerPrincipal>>,
     config: LspClientConfig,
     connection: Arc<Connection>,
-    /// Held while the server is told about a change, so that it gets the versions in their order.
+    /// Held until a change is in line for the server, so that it gets the versions in their order. The
+    /// record changes at that moment, because the change is sent even if the call is cancelled.
     open_docs: Mutex<BTreeMap<String, OpenDocumentState>>,
     /// Held during the handshake, so that calls at the same time wait for one.
     handshake: Mutex<Handshake>,
@@ -284,12 +285,10 @@ impl LspMuxClient {
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
-        let connection = Arc::new(Connection::new(
-            workspace.clone(),
-            writer,
-            config.max_frame_bytes,
-        ));
-        let running = Arc::clone(&connection).run(reader, config.max_header_bytes);
+        let (connection, messages) = Connection::new(workspace.clone(), config.max_frame_bytes);
+        let connection = Arc::new(connection);
+        let running =
+            Arc::clone(&connection).run(reader, config.max_header_bytes, writer, messages);
         let connection_task = tokio::spawn(running).abort_handle();
 
         Self {
@@ -334,7 +333,7 @@ impl LspMuxClient {
     }
 
     /// Whether the client can still send requests: it was not shut down or revoked, the server has
-    /// not closed the connection, and no message or handshake was interrupted.
+    /// not closed the connection, it reads its input, and no handshake was interrupted.
     pub(crate) fn is_usable(&self) -> bool {
         let is_interrupted = self
             .handshake
@@ -502,13 +501,12 @@ impl LspMuxClient {
             .await;
         }
 
+        // This also closes the input of the server.
         self.connection_task.abort();
         let killed = self.kill_process_tree().await;
-        // Only now, because a write that the server did not read ends when the server does.
         self.connection.end(ConnectionFault::Closed(
             "the language server was shut down".to_owned(),
         ));
-        self.connection.close_writer().await;
         killed
     }
 

@@ -12,13 +12,13 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 use oms_tool_lsp::{
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, Diagnostic, LSP_TOOL_ID, LspClientConfig,
-    LspError, LspMuxClient, LspTool, LspToolConfig, Position, Range, WorkspaceRoot,
-    path_to_file_uri, read_lsp_frame, write_lsp_frame,
+    DEFAULT_LSP_REQUEST_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, Diagnostic,
+    LSP_TOOL_ID, LspClientConfig, LspError, LspMuxClient, LspTool, LspToolConfig, Position, Range,
+    WorkspaceRoot, path_to_file_uri, read_lsp_frame, write_lsp_frame,
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{BufReader, DuplexStream, duplex},
+    io::{AsyncBufReadExt, BufReader, DuplexStream, duplex},
     time::timeout,
 };
 
@@ -35,11 +35,19 @@ impl FakeServer {
     /// The server and its client. `input_buffer` is how much the client can write before the server
     /// reads.
     fn connect(input_buffer: usize) -> (Self, LspMuxClient) {
+        Self::connect_with_timeout(input_buffer, DEFAULT_LSP_REQUEST_TIMEOUT)
+    }
+
+    fn connect_with_timeout(
+        input_buffer: usize,
+        request_timeout: Duration,
+    ) -> (Self, LspMuxClient) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (client_writer, input) = duplex(input_buffer);
         let (output, client_reader) = duplex(64 * 1024);
         let mut config = LspClientConfig::for_workspace(workspace.path());
         config.max_frame_bytes = 64 * 1024;
+        config.request_timeout = request_timeout;
         let client = LspMuxClient::from_streams(
             WorkspaceRoot::new(workspace.path()).expect("workspace"),
             client_reader,
@@ -153,20 +161,46 @@ async fn a_handshake_is_not_repeated_after_it_was_cancelled() {
 }
 
 #[tokio::test]
-async fn nothing_is_sent_after_half_a_message() {
+async fn a_message_is_sent_to_its_end_if_its_call_is_cancelled() {
     let (mut server, client) = FakeServer::connect(16);
-    timeout(
-        Duration::ZERO,
-        client.did_open("a.rs", None, "fn a() {}".to_owned()),
-    )
-    .await
-    .expect_err("the message does not fit in the pipe");
+    tokio::select! {
+        opened = client.did_open("a.rs", None, "fn a() {}".to_owned()) => {
+            panic!("the message does not fit in the pipe: {opened:?}")
+        }
+        part = server.input.fill_buf() => assert!(!part.expect("a part").is_empty()),
+    }
 
-    let error = client.workspace_symbols("a").await;
-    assert!(
-        matches!(&error, Err(LspError::TransportClosed(_))),
-        "{error:?}"
+    // The next message has to be a change, because the server knows the document.
+    let (changed, sent) = tokio::join!(
+        client.did_change("a.rs", "fn b() {}".to_owned(), None),
+        async { [server.next_message().await, server.next_message().await] },
     );
+    assert_eq!(changed.expect("the connection is still open").version, 2);
+    let sent = sent.map(|message| {
+        let message = message.expect("a complete message");
+        let version = message["params"]["textDocument"]["version"].as_i64();
+        (message["method"].as_str().map(str::to_owned), version)
+    });
+    let expected = [("textDocument/didOpen", 1), ("textDocument/didChange", 2)];
+    assert_eq!(
+        sent,
+        expected.map(|(method, version)| (Some(method.to_owned()), Some(version)))
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_sent_after_a_message_that_the_server_does_not_read() {
+    let (mut server, client) = FakeServer::connect_with_timeout(16, Duration::from_millis(50));
+    let error = client.workspace_symbols("a").await;
+    assert!(matches!(&error, Err(LspError::Timeout { .. })), "{error:?}");
+    timeout(DEADLINE, async {
+        while !matches!(
+            client.workspace_symbols("a").await,
+            Err(LspError::TransportClosed(_))
+        ) {}
+    })
+    .await
+    .expect("the pipe must be closed");
     assert_eq!(server.next_message().await, None);
 }
 
