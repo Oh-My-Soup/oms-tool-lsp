@@ -17,6 +17,11 @@ pub struct OpenDocumentState {
     pub language_id: String,
     pub version: i64,
     pub text: String,
+    /// The [`DiagnosticsLedger::update_seq`](crate::DiagnosticsLedger::update_seq) when this version
+    /// was put in line for the server. A report without a version that is not newer is about an older
+    /// text.
+    #[serde(skip)]
+    pub(super) reports_before: u64,
 }
 
 impl LspMuxClient {
@@ -44,12 +49,13 @@ impl LspMuxClient {
             .to_owned();
         let mut docs = self.open_docs.lock().await;
         let previous = docs.get(&contained.uri);
-        let document = OpenDocumentState {
+        let mut document = OpenDocumentState {
             version: next_version(previous, None)?,
             uri: contained.uri,
             relative_path: contained.relative_path,
             language_id,
             text,
+            reports_before: 0,
         };
         let queued = match previous {
             Some(open) if open.language_id == document.language_id => {
@@ -66,11 +72,10 @@ impl LspMuxClient {
             }
             None => self.queue_open(&document).await?,
         };
+        document.reports_before = self.connection.lock_ledger().update_seq();
         docs.insert(document.uri.clone(), document.clone());
         drop(docs);
-        queued
-            .written("textDocument/didOpen", self.config.request_timeout)
-            .await?;
+        queued.written("textDocument/didOpen").await?;
         Ok(document)
     }
 
@@ -93,7 +98,7 @@ impl LspMuxClient {
                 contained.relative_path
             )));
         }
-        let document = OpenDocumentState {
+        let mut document = OpenDocumentState {
             version: next_version(previous, explicit_version)?,
             language_id: previous.map_or_else(
                 || infer_language_id(&contained.abs_path).to_owned(),
@@ -102,17 +107,17 @@ impl LspMuxClient {
             uri: contained.uri,
             relative_path: contained.relative_path,
             text: new_text,
+            reports_before: 0,
         };
         let queued = if previous.is_some() {
             self.queue_change(&document).await?
         } else {
             self.queue_open(&document).await?
         };
+        document.reports_before = self.connection.lock_ledger().update_seq();
         docs.insert(document.uri.clone(), document.clone());
         drop(docs);
-        queued
-            .written("textDocument/didChange", self.config.request_timeout)
-            .await?;
+        queued.written("textDocument/didChange").await?;
         Ok(document)
     }
 

@@ -4,10 +4,10 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -106,13 +106,18 @@ pub(super) struct Outgoing {
 /// A message that will be written, whether somebody waits for that or not.
 pub(super) struct QueuedMessage {
     written: oneshot::Receiver<()>,
+    /// How long sending it may take, with the wait for room in the queue.
+    timeout: Duration,
+    started: Instant,
 }
 
 impl QueuedMessage {
-    pub(super) async fn written(self, method: &str, timeout: Duration) -> Result<(), LspError> {
-        match tokio::time::timeout(timeout, self.written).await {
+    /// Wait until it is written, for the rest of its time.
+    pub(super) async fn written(self, method: &str) -> Result<(), LspError> {
+        let left = self.timeout.saturating_sub(self.started.elapsed());
+        match tokio::time::timeout(left, self.written).await {
             Ok(written) => written.map_err(|_closed| pipe_closed()),
-            Err(_elapsed) => Err(timeout_error(method, timeout)),
+            Err(_elapsed) => Err(timeout_error(method, self.timeout)),
         }
     }
 }
@@ -168,7 +173,7 @@ pub(super) struct Connection {
     max_frame_bytes: usize,
     /// The requests without an answer, by their ID.
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
-    pub(super) ledger: tokio::sync::Mutex<DiagnosticsLedger>,
+    ledger: Mutex<DiagnosticsLedger>,
     /// Notified after new diagnostics and at the end of the connection.
     pub(super) changed: Notify,
     /// Set once, when the connection ends.
@@ -188,7 +193,7 @@ impl Connection {
             messages,
             max_frame_bytes,
             pending: Mutex::new(HashMap::new()),
-            ledger: tokio::sync::Mutex::new(DiagnosticsLedger::new()),
+            ledger: Mutex::new(DiagnosticsLedger::new()),
             changed: Notify::new(),
             fault: OnceLock::new(),
             next_id: AtomicU64::new(1),
@@ -198,6 +203,10 @@ impl Connection {
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Answer>>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn lock_ledger(&self) -> MutexGuard<'_, DiagnosticsLedger> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// # Errors
@@ -214,13 +223,15 @@ impl Connection {
         self.fault.get().is_none() && !self.messages.is_closed()
     }
 
-    /// Put a message in line. If this is cancelled, it is not sent at all.
+    /// Put a message in line. If this is cancelled, it is not sent at all. `timeout` counts for all
+    /// of sending it, also for [`QueuedMessage::written`].
     async fn queue(
         &self,
         method: &str,
         message: &Value,
         timeout: Duration,
     ) -> Result<QueuedMessage, LspError> {
+        let started = Instant::now();
         let (sender, written) = oneshot::channel();
         let outgoing = Outgoing {
             frame: encode_lsp_frame(message, self.max_frame_bytes)?,
@@ -228,7 +239,11 @@ impl Connection {
             written: sender,
         };
         match tokio::time::timeout(timeout, self.messages.send(outgoing)).await {
-            Ok(Ok(())) => Ok(QueuedMessage { written }),
+            Ok(Ok(())) => Ok(QueuedMessage {
+                written,
+                timeout,
+                started,
+            }),
             Ok(Err(_closed)) => Err(pipe_closed()),
             Err(_elapsed) => Err(timeout_error(method, timeout)),
         }
@@ -257,7 +272,7 @@ impl Connection {
     ) -> Result<(), LspError> {
         self.queue_notification(method, params, timeout)
             .await?
-            .written(method, timeout)
+            .written(method)
             .await
     }
 
@@ -282,7 +297,7 @@ impl Connection {
         });
         self.queue(method, &message, timeout)
             .await?
-            .written(method, timeout)
+            .written(method)
             .await?;
 
         match tokio::time::timeout(timeout, answer).await {
@@ -295,15 +310,16 @@ impl Connection {
     }
 
     /// Exchange messages with the server until it closes its output, breaks the protocol, or does not
-    /// read its input in time.
+    /// read its input in time. Returns which of them it was, for [`Self::end`].
     pub(super) async fn run<R>(
-        self: Arc<Self>,
+        &self,
         reader: R,
         max_header_bytes: usize,
         writer: BoxAsyncWrite,
         messages: mpsc::Receiver<Outgoing>,
         reply_timeout: Duration,
-    ) where
+    ) -> ConnectionFault
+    where
         R: AsyncRead + Unpin,
     {
         let (replies, queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
@@ -322,11 +338,10 @@ impl Connection {
             )
         };
         // The end of one side ends the other, which also closes the input of the server.
-        let fault = tokio::select! {
+        tokio::select! {
             fault = self.read_messages(reader, max_header_bytes, replies) => fault,
             fault = write => fault,
-        };
-        self.end(fault);
+        }
     }
 
     async fn read_messages<R>(
@@ -374,7 +389,7 @@ impl Connection {
                 }
                 (None, Some("textDocument/publishDiagnostics")) => {
                     if let Some(params) = message.get_mut("params").map(Value::take) {
-                        self.record_diagnostics(params).await;
+                        self.record_diagnostics(params);
                     }
                 }
                 (None, _) => {}
@@ -383,14 +398,14 @@ impl Connection {
     }
 
     /// Files outside the workspace are ignored.
-    async fn record_diagnostics(&self, params: Value) {
+    fn record_diagnostics(&self, params: Value) {
         let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) else {
             return;
         };
         let Ok(contained) = self.workspace.resolve_contained(&params.uri) else {
             return;
         };
-        self.ledger.lock().await.record(
+        self.lock_ledger().record(
             contained.uri,
             contained.relative_path,
             params.version,
@@ -469,4 +484,43 @@ fn extract_jsonrpc_outcome(msg: &Value) -> Result<Value, LspError> {
         }
     }
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Longer than any step here takes.
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn waiting_for_room_counts_for_the_time_to_send() {
+        let workspace = WorkspaceRoot::new(std::env::temp_dir()).expect("workspace");
+        let (connection, mut messages) = Connection::new(workspace, 1024);
+        let limit = 2 * DEADLINE;
+        let queue = || connection.queue_notification("test", Value::Null, limit);
+        for _ in 0..MAX_QUEUED_MESSAGES {
+            queue().await.expect("there is room");
+        }
+
+        let mut waiting = std::pin::pin!(queue());
+        let has_room = timeout(Duration::ZERO, &mut waiting).await.is_ok();
+        assert!(!has_room, "the queue is full");
+        let has_waited = Instant::now();
+        messages.recv().await.expect("a message");
+        let mut queued = waiting.await.expect("there is room again");
+        assert!(queued.started <= has_waited);
+
+        // As if there had been no room for all of the time.
+        queued.started = queued.started.checked_sub(limit).expect("an earlier time");
+        let written = timeout(DEADLINE, queued.written("test"))
+            .await
+            .expect("no time is left");
+        assert!(
+            matches!(&written, Err(LspError::Timeout { .. })),
+            "{written:?}"
+        );
+    }
 }
