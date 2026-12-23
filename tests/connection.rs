@@ -412,44 +412,54 @@ async fn failed_diagnostics_are_not_reported_as_none() {
 
 #[tokio::test]
 async fn diagnostics_of_an_older_version_are_marked() {
-    let (mut server, client) = FakeServer::connect(64 * 1024);
-    let client = Arc::new(client);
-    let tool = tool_with_client(&server, &client);
-    let run = async |args: Value| match call(&tool, args, CancelSignal::never())
-        .await
-        .expect("the call succeeds")
-        .content_blocks
-        .as_slice()
-    {
-        [ContentBlock::Text { text }] => text.clone(),
-        other => panic!("expected text, got {other:?}"),
-    };
-    tokio::join!(
-        run(json!({ "op": "did_open", "file": "a.rs", "text": "fn a() {}" })),
-        server.start(json!({})),
-    );
-    let uri = path_to_file_uri(&server.workspace.path().join("a.rs"));
-    let published = json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/publishDiagnostics",
-        "params": { "uri": uri, "version": 1, "diagnostics": [] },
-    });
-    server.send(published).await;
-    client
-        .wait_for_diagnostics("a.rs", Some(1), DEADLINE)
-        .await
-        .expect("wait")
-        .expect("the diagnostics were sent");
-    let ask = json!({ "op": "diagnostics", "file": "a.rs" });
-    assert_eq!(run(ask.clone()).await, "No diagnostics.");
+    // A server need not say which version a report is about.
+    for names_version in [true, false] {
+        let (mut server, client) = FakeServer::connect(64 * 1024);
+        let client = Arc::new(client);
+        let tool = tool_with_client(&server, &client);
+        let run = async |args: Value| match call(&tool, args, CancelSignal::never())
+            .await
+            .expect("the call succeeds")
+            .content_blocks
+            .as_slice()
+        {
+            [ContentBlock::Text { text }] => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        tokio::join!(
+            run(json!({ "op": "did_open", "file": "a.rs", "text": "fn a() {}" })),
+            server.start(json!({})),
+        );
+        let uri = path_to_file_uri(&server.workspace.path().join("a.rs"));
+        let ask = json!({ "op": "diagnostics", "file": "a.rs" });
+        for version in 1..=2 {
+            let published = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": uri,
+                    "version": names_version.then_some(version),
+                    "diagnostics": [],
+                },
+            });
+            server.send(published).await;
+            client
+                .wait_for_diagnostics("a.rs", Some(version), DEADLINE)
+                .await
+                .expect("wait")
+                .expect("the diagnostics were sent");
+            assert_eq!(run(ask.clone()).await, "No diagnostics.");
 
-    run(json!({ "op": "did_change", "file": "a.rs", "text": "fn a( {}" })).await;
-    let outdated = run(ask).await;
-    assert!(
-        outdated.contains("not reported on version 2 of `a.rs`"),
-        "{outdated}"
-    );
-    assert!(!outdated.contains("No diagnostics."), "{outdated}");
+            run(json!({ "op": "did_change", "file": "a.rs", "text": "fn a( {}" })).await;
+            let newer = version + 1;
+            let outdated = run(ask.clone()).await;
+            assert!(
+                outdated.contains(&format!("not reported on version {newer} of `a.rs`")),
+                "{outdated}"
+            );
+            assert!(!outdated.contains("No diagnostics."), "{outdated}");
+        }
+    }
 }
 
 #[test]

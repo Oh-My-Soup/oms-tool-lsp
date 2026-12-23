@@ -110,10 +110,37 @@ const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
 
 /// The server process. The principal shares the slot to kill it on revocation. Dropping a child
 /// kills its process tree.
+#[derive(Clone)]
 enum SupervisedProcess {
     Confined(ChildSlot),
     CleanEnv(TreeSlot),
     ExternalStreams,
+}
+
+impl SupervisedProcess {
+    /// The lock of the slot is held until the server is gone, so that a revocation at the same time
+    /// does not report the end too early. If the kill fails, the child stays in the slot, and a
+    /// revocation or the drop of the client tries again.
+    async fn kill(&self) -> Result<(), LspError> {
+        match self {
+            Self::Confined(slot) => {
+                let mut guard = slot.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    child.kill_tree().await.map_err(kill_error)?;
+                    *guard = None;
+                }
+            }
+            Self::CleanEnv(slot) => {
+                let mut guard = slot.lock().await;
+                if let Some(tree) = guard.as_mut() {
+                    tree.kill().await.map_err(kill_error)?;
+                    *guard = None;
+                }
+            }
+            Self::ExternalStreams => {}
+        }
+        Ok(())
+    }
 }
 
 /// How far the handshake with the server has come.
@@ -140,7 +167,7 @@ pub struct LspMuxClient {
     shut_down: AtomicBool,
     pid: Option<u32>,
     process: SupervisedProcess,
-    /// Runs [`Connection::run`].
+    /// Runs [`Connection::run`], and kills the server after that.
     connection_task: AbortHandle,
 }
 
@@ -287,14 +314,23 @@ impl LspMuxClient {
     {
         let (connection, messages) = Connection::new(workspace.clone(), config.max_frame_bytes);
         let connection = Arc::new(connection);
-        let running = Arc::clone(&connection).run(
-            reader,
-            config.max_header_bytes,
-            writer,
-            messages,
-            config.request_timeout,
-        );
-        let connection_task = tokio::spawn(running).abort_handle();
+        let running = Arc::clone(&connection);
+        let server = process.clone();
+        let max_header_bytes = config.max_header_bytes;
+        let reply_timeout = config.request_timeout;
+        let connection_task = tokio::spawn(async move {
+            let fault = running
+                .run(reader, max_header_bytes, writer, messages, reply_timeout)
+                .await;
+            // Nobody can ask the server to end any more. On Windows, a write that ran out of time
+            // also goes on until the server is gone.
+            let fault = server.kill().await.map_or_else(
+                |error| ConnectionFault::Closed(error.to_string()),
+                |()| fault,
+            );
+            running.end(fault);
+        })
+        .abort_handle();
 
         Self {
             workspace,
@@ -515,30 +551,10 @@ impl LspMuxClient {
         killed
     }
 
-    /// Terminate the underlying language server process tree immediately.
-    ///
-    /// The lock of the slot is held until the server is gone, so that a revocation at the same time
-    /// does not report the end too early. If the kill fails, the child stays in the slot, and a
+    /// Terminate the underlying language server process tree immediately. If that fails, a
     /// revocation or the drop of this client tries again.
     pub async fn kill_process_tree(&self) -> Result<(), LspError> {
-        match &self.process {
-            SupervisedProcess::Confined(slot) => {
-                let mut guard = slot.lock().await;
-                if let Some(child) = guard.as_mut() {
-                    child.kill_tree().await.map_err(kill_error)?;
-                    *guard = None;
-                }
-            }
-            SupervisedProcess::CleanEnv(slot) => {
-                let mut guard = slot.lock().await;
-                if let Some(tree) = guard.as_mut() {
-                    tree.kill().await.map_err(kill_error)?;
-                    *guard = None;
-                }
-            }
-            SupervisedProcess::ExternalStreams => {}
-        }
-        Ok(())
+        self.process.kill().await
     }
 }
 

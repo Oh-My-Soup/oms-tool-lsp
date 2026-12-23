@@ -1463,6 +1463,34 @@ async fn a_server_that_ended_is_replaced_after_a_new_approval() {
 }
 
 #[tokio::test]
+async fn a_server_that_does_not_read_its_input_is_killed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut config = LspClientConfig::for_workspace(tmp.path());
+    config.request_timeout = Duration::from_millis(50);
+    let client = LspMuxClient::spawn_clean_env(
+        tmp.path(),
+        mock_lsp_server_bin(),
+        ["--read-nothing"],
+        None,
+        config,
+    )
+    .await
+    .expect("spawn");
+    let pid = client.pid().expect("pid");
+
+    let more_than_a_pipe_holds = "x".repeat(1024 * 1024);
+    client
+        .workspace_symbols(&more_than_a_pipe_holds)
+        .await
+        .expect_err("nobody reads it");
+    client
+        .wait_for_diagnostics("a.rs", None, Duration::from_secs(20))
+        .await
+        .expect_err("the connection has ended");
+    assert!(!process_is_running(pid), "the server must be gone");
+}
+
+#[tokio::test]
 async fn ending_servers_does_not_wait_for_answers_that_cannot_come() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = LspTool::new(

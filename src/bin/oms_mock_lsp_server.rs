@@ -601,6 +601,11 @@ fn main() {
             pull_diagnostics = true;
         } else if arg == "--emit-oversize-on-hover" {
             emit_oversize_on_hover = true;
+        } else if arg == "--read-nothing" {
+            // Live without reading a message until somebody kills the server.
+            loop {
+                std::thread::park();
+            }
         }
     }
 

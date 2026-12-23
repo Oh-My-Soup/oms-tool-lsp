@@ -21,19 +21,21 @@ impl LspMuxClient {
     ) -> Result<Option<FileDiagnosticsSnapshot>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
         let recorded = async {
+            let reports_before = self
+                .open_docs
+                .lock()
+                .await
+                .get(&contained.uri)
+                .map_or(0, |document| document.reports_before);
             loop {
                 let changed = self.connection.changed.notified();
-                let snapshot = self
-                    .connection
-                    .ledger
-                    .lock()
-                    .await
-                    .get(&contained.uri)
-                    .cloned();
+                let snapshot = self.connection.lock_ledger().get(&contained.uri).cloned();
                 if let Some(snapshot) = snapshot {
                     let is_current = match (min_version, snapshot.version) {
                         (Some(wanted), Some(actual)) => actual >= wanted,
-                        _ => true,
+                        // The server need not say which version it has checked.
+                        (Some(_), None) => snapshot.update_seq > reports_before,
+                        (None, _) => true,
                     };
                     if is_current {
                         return Ok(Some(snapshot));
@@ -45,20 +47,19 @@ impl LspMuxClient {
         };
         match tokio::time::timeout(timeout, recorded).await {
             Ok(result) => result,
-            Err(_elapsed) => {
-                let ledger = self.connection.ledger.lock().await;
-                Ok(ledger.get(&contained.uri).cloned())
-            }
+            Err(_elapsed) => Ok(self.connection.lock_ledger().get(&contained.uri).cloned()),
         }
     }
 
     /// The version of an open document, if `snapshot` is about an older one.
     pub(crate) async fn newer_version(&self, snapshot: &FileDiagnosticsSnapshot) -> Option<i64> {
-        let checked = snapshot.version?;
         let docs = self.open_docs.lock().await;
         docs.get(&snapshot.uri)
+            .filter(|document| match snapshot.version {
+                Some(checked) => checked < document.version,
+                None => snapshot.update_seq <= document.reports_before,
+            })
             .map(|document| document.version)
-            .filter(|&current| current > checked)
     }
 
     /// 4. `diagnostics`: Query the live [`DiagnosticsLedger`](crate::DiagnosticsLedger) (populated by
@@ -71,7 +72,7 @@ impl LspMuxClient {
         uri_or_path: Option<&str>,
     ) -> Result<Vec<FileDiagnosticsSnapshot>, LspError> {
         let Some(target) = uri_or_path else {
-            return Ok(self.connection.ledger.lock().await.all_snapshots());
+            return Ok(self.connection.lock_ledger().all_snapshots());
         };
         let contained = self.workspace.resolve_contained(target)?;
         let version = self
@@ -92,13 +93,7 @@ impl LspMuxClient {
             return Ok(published.into_iter().collect());
         }
 
-        let published = self
-            .connection
-            .ledger
-            .lock()
-            .await
-            .get(&contained.uri)
-            .cloned();
+        let published = self.connection.lock_ledger().get(&contained.uri).cloned();
         let answer = self
             .send_request(
                 "textDocument/diagnostic",
@@ -117,7 +112,7 @@ impl LspMuxClient {
         let diagnostics: Vec<Diagnostic> = serde_json::from_value(items).map_err(|error| {
             LspError::Protocol(format!("invalid textDocument/diagnostic answer: {error}"))
         })?;
-        let snapshot = self.connection.ledger.lock().await.record(
+        let snapshot = self.connection.lock_ledger().record(
             contained.uri,
             contained.relative_path,
             version,
