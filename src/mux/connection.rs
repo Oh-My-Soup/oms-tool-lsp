@@ -104,21 +104,27 @@ pub(super) struct Outgoing {
 }
 
 /// A message that will be written, whether somebody waits for that or not.
-pub(super) struct QueuedMessage {
+pub(super) struct QueuedMessage<'a> {
+    connection: &'a Connection,
     written: oneshot::Receiver<()>,
     /// How long sending it may take, with the wait for room in the queue.
     timeout: Duration,
     started: Instant,
 }
 
-impl QueuedMessage {
+impl QueuedMessage<'_> {
     /// Wait until it is written, for the rest of its time.
     pub(super) async fn written(self, method: &str) -> Result<(), LspError> {
         let left = self.timeout.saturating_sub(self.started.elapsed());
-        match tokio::time::timeout(left, self.written).await {
-            Ok(written) => written.map_err(|_closed| pipe_closed()),
-            Err(_elapsed) => Err(timeout_error(method, self.timeout)),
-        }
+        let written = async {
+            match self.written.await {
+                Ok(()) => Ok(()),
+                Err(_closed) => Err(self.connection.end_reason().await),
+            }
+        };
+        tokio::time::timeout(left, written)
+            .await
+            .unwrap_or_else(|_elapsed| Err(timeout_error(method, self.timeout)))
     }
 }
 
@@ -160,10 +166,6 @@ async fn write_in_time(
                 timeout.as_millis()
             )))
         })
-}
-
-fn pipe_closed() -> LspError {
-    LspError::TransportClosed("LSP stdin pipe is closed".to_owned())
 }
 
 pub(super) struct Connection {
@@ -218,6 +220,18 @@ impl Connection {
             .map_or(Ok(()), |fault| Err(fault.to_error()))
     }
 
+    /// Why the connection ends, for a call that finds the pipe closed. That can be a moment before
+    /// [`Self::end`]. On Windows, the server can also answer a message before its write is over.
+    async fn end_reason(&self) -> LspError {
+        loop {
+            let changed = self.changed.notified();
+            if let Err(reason) = self.check_open() {
+                return reason;
+            }
+            changed.await;
+        }
+    }
+
     /// Whether messages can still be sent.
     pub(super) fn is_open(&self) -> bool {
         self.fault.get().is_none() && !self.messages.is_closed()
@@ -230,7 +244,7 @@ impl Connection {
         method: &str,
         message: &Value,
         timeout: Duration,
-    ) -> Result<QueuedMessage, LspError> {
+    ) -> Result<QueuedMessage<'_>, LspError> {
         let started = Instant::now();
         let (sender, written) = oneshot::channel();
         let outgoing = Outgoing {
@@ -238,15 +252,20 @@ impl Connection {
             timeout,
             written: sender,
         };
-        match tokio::time::timeout(timeout, self.messages.send(outgoing)).await {
-            Ok(Ok(())) => Ok(QueuedMessage {
-                written,
-                timeout,
-                started,
-            }),
-            Ok(Err(_closed)) => Err(pipe_closed()),
-            Err(_elapsed) => Err(timeout_error(method, timeout)),
-        }
+        let queued = async {
+            match self.messages.send(outgoing).await {
+                Ok(()) => Ok(QueuedMessage {
+                    connection: self,
+                    written,
+                    timeout,
+                    started,
+                }),
+                Err(_closed) => Err(self.end_reason().await),
+            }
+        };
+        tokio::time::timeout(timeout, queued)
+            .await
+            .unwrap_or_else(|_elapsed| Err(timeout_error(method, timeout)))
     }
 
     pub(super) async fn queue_notification(
@@ -254,7 +273,7 @@ impl Connection {
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<QueuedMessage, LspError> {
+    ) -> Result<QueuedMessage<'_>, LspError> {
         self.check_open()?;
         let message = json!({
             "jsonrpc": "2.0",
@@ -488,12 +507,48 @@ fn extract_jsonrpc_outcome(msg: &Value) -> Result<Value, LspError> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use tokio::time::timeout;
 
     use super::*;
 
     /// Longer than any step here takes.
     const DEADLINE: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_closed_pipe_is_reported_with_the_reason_of_the_end() {
+        let workspace = WorkspaceRoot::new(std::env::temp_dir()).expect("workspace");
+        let (connection, messages) = Connection::new(workspace, 1024);
+        // The server answers with a frame that is too large before the request is written.
+        let (writer, _input) = tokio::io::duplex(16);
+        let answer = b"Content-Length: 67108864\r\n\r\n".as_slice();
+        let mut early = std::pin::pin!(connection.request("early", Value::Null, DEADLINE));
+        assert_waits(&mut early).await;
+        let fault = connection
+            .run(answer, 1024, Box::new(writer), messages, DEADLINE)
+            .await;
+
+        // The server is killed now, and the calls have to wait for the end.
+        let mut late = std::pin::pin!(connection.request("late", Value::Null, DEADLINE));
+        assert_waits(&mut early).await;
+        assert_waits(&mut late).await;
+        connection.end(fault);
+        for error in [early.await, late.await] {
+            assert!(
+                matches!(&error, Err(LspError::FrameTooLarge { .. })),
+                "{error:?}"
+            );
+        }
+    }
+
+    async fn assert_waits(call: &mut (impl Future + Unpin)) {
+        tokio::select! {
+            biased;
+            _ = call => panic!("the call must wait"),
+            () = std::future::ready(()) => {}
+        }
+    }
 
     #[tokio::test]
     async fn waiting_for_room_counts_for_the_time_to_send() {

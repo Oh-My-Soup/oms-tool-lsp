@@ -125,14 +125,17 @@ impl LspMuxClient {
         &self,
         method: &str,
         params: Value,
-    ) -> Result<QueuedMessage, LspError> {
+    ) -> Result<QueuedMessage<'_>, LspError> {
         self.check_ready_for_io()?;
         self.connection
             .queue_notification(method, params, self.config.request_timeout)
             .await
     }
 
-    async fn queue_open(&self, document: &OpenDocumentState) -> Result<QueuedMessage, LspError> {
+    async fn queue_open(
+        &self,
+        document: &OpenDocumentState,
+    ) -> Result<QueuedMessage<'_>, LspError> {
         self.queue_notification(
             "textDocument/didOpen",
             json!({
@@ -147,7 +150,10 @@ impl LspMuxClient {
         .await
     }
 
-    async fn queue_change(&self, document: &OpenDocumentState) -> Result<QueuedMessage, LspError> {
+    async fn queue_change(
+        &self,
+        document: &OpenDocumentState,
+    ) -> Result<QueuedMessage<'_>, LspError> {
         self.queue_notification(
             "textDocument/didChange",
             json!({
