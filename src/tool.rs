@@ -30,8 +30,9 @@ use self::input::{LspOp, LspToolInput};
 use crate::{
     authority::{
         LSP_SERVER_PROGRAM_HANDLE, LspServerPrincipal, WORKSPACE_ROOT_HANDLE,
-        admit_lsp_capabilities, admit_unconfined_lsp_capabilities, capability_set_from_specs,
-        required_lsp_server_capabilities, required_unconfined_lsp_server_capabilities,
+        admit_lsp_capabilities, admit_unconfined_lsp_capabilities, authorizes_lsp_program_handle,
+        capability_set_from_specs, required_lsp_server_capabilities,
+        required_unconfined_lsp_server_capabilities,
     },
     error::LspError,
     mux::{LspClientConfig, LspMuxClient},
@@ -249,21 +250,23 @@ impl LspTool {
         first_error.map_or(Ok(statuses), Err)
     }
 
-    /// A principal carrying the minimum authority needed for `execution_mode`, for a call that
-    /// carries no capabilities to derive one from.
-    fn minimal_principal(
+    /// A principal carrying the minimum confined authority (`fs_read` + `process_spawn`), for a
+    /// confined server start that carries no capabilities to derive one from.
+    ///
+    /// Never mints `fs_write` or `network_connect`; unconfined (`CleanEnvProcess`) servers must
+    /// always derive their principal from explicit invocation grants.
+    fn minimal_confined_principal(
         &self,
         session_id: SessionId,
-        execution_mode: LspExecutionMode,
     ) -> Result<Arc<LspServerPrincipal>, LspError> {
-        let requested = required_capabilities_for_mode(execution_mode, self.config.workspace_scope);
+        let requested = required_lsp_server_capabilities(self.config.workspace_scope);
         let mut parent_caps = requested;
         parent_caps.flags.delegate = true;
         let auth_domain =
             AuthorizationDomain::new(format!("oms-tool-lsp-s{}", session_id.as_u64()))
                 .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
         let principal = LspServerPrincipal::attenuate(
-            "lsp-server",
+            LSP_SERVER_PROGRAM_HANDLE,
             session_id,
             auth_domain,
             parent_caps,
@@ -304,7 +307,14 @@ impl LspTool {
 
         let requested = required_capabilities_for_mode(execution_mode, self.config.workspace_scope);
 
-        if self.config.require_invocation_grants || !invocation.granted_capabilities.is_empty() {
+        // Unconfined (`CleanEnvProcess`) servers always require explicit full invocation grants,
+        // independent of `require_invocation_grants`, so capability-unaware callers cannot start
+        // an unsandboxed server without the advertised `NO SANDBOX` grants.
+        let enforce_invocation_grants = self.config.require_invocation_grants
+            || execution_mode == LspExecutionMode::CleanEnvProcess
+            || !invocation.granted_capabilities.is_empty();
+
+        let inv_caps = if enforce_invocation_grants {
             let inv_caps = capability_set_from_specs(
                 &invocation.granted_capabilities,
                 self.config.workspace_scope,
@@ -312,7 +322,9 @@ impl LspTool {
             if !inv_caps.flags.process_spawn {
                 return Err(LspError::CapabilityDenied {
                     op: "lsp".to_owned(),
-                    reason: "invocation lacks granted `ProcessSpawn` capability".to_owned(),
+                    reason: format!(
+                        "invocation lacks granted `ProcessSpawn` capability for `{LSP_SERVER_PROGRAM_HANDLE}`"
+                    ),
                 });
             }
             if !inv_caps.flags.fs_read {
@@ -324,31 +336,26 @@ impl LspTool {
             if execution_mode == LspExecutionMode::CleanEnvProcess {
                 check_unconfined_grants(&invocation.granted_capabilities)?;
             }
-            if self.config.parent_capabilities.is_none() {
-                let auth_domain = AuthorizationDomain::new(format!(
-                    "oms-tool-lsp-s{}",
-                    invocation.session_id.as_u64()
-                ))
-                .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
-                let principal = LspServerPrincipal::attenuate(
-                    "lsp-server",
-                    invocation.session_id,
-                    auth_domain,
-                    inv_caps,
-                    requested,
-                )?;
-                return Ok(Some(Arc::new(principal)));
-            }
-        }
+            Some(inv_caps)
+        } else {
+            None
+        };
 
-        if let Some(parent_caps) = self.config.parent_capabilities {
+        let delegating_caps = match (self.config.parent_capabilities, inv_caps) {
+            (Some(parent_caps), Some(inv_caps)) => Some(parent_caps.intersect(&inv_caps)),
+            (Some(parent_caps), None) => Some(parent_caps),
+            (None, Some(inv_caps)) => Some(inv_caps),
+            (None, None) => None,
+        };
+
+        if let Some(parent_caps) = delegating_caps {
             let auth_domain = AuthorizationDomain::new(format!(
                 "oms-tool-lsp-s{}",
                 invocation.session_id.as_u64()
             ))
             .map_err(|error| LspError::InvalidArgument(error.to_string()))?;
             let principal = LspServerPrincipal::attenuate(
-                "lsp-server",
+                LSP_SERVER_PROGRAM_HANDLE,
                 invocation.session_id,
                 auth_domain,
                 parent_caps,
@@ -422,9 +429,17 @@ impl LspTool {
         }
 
         // Both modes need a principal: it is what kills the server on revocation.
-        let principal = match principal_opt {
-            Some(principal) => principal,
-            None => self.minimal_principal(invocation.session_id, server.execution_mode)?,
+        let principal = match (principal_opt, server.execution_mode) {
+            (Some(principal), _) => principal,
+            (None, LspExecutionMode::OsConfined) => {
+                self.minimal_confined_principal(invocation.session_id)?
+            }
+            (None, LspExecutionMode::CleanEnvProcess) => {
+                return Err(LspError::CapabilityDenied {
+                    op: "lsp".to_owned(),
+                    reason: "unconfined LSP server requires explicit capability grants".to_owned(),
+                });
+            }
         };
 
         let client = match server.execution_mode {
@@ -527,23 +542,24 @@ fn required_capabilities_for_mode(
 }
 
 /// Verify that an invocation starting an unconfined (`CleanEnvProcess`) server explicitly carries
-/// `ProcessSpawn { allow_network: true, .. }` and unrestricted `FsWrite` on `host-filesystem`.
+/// `ProcessSpawn` for [`LSP_SERVER_PROGRAM_HANDLE`] with `allow_network: true` and unrestricted
+/// `FsWrite` on `host-filesystem`.
 fn check_unconfined_grants(granted: &[CapabilitySpec]) -> Result<(), LspError> {
     let has_network_spawn = granted.iter().any(|capability| {
         matches!(
             capability,
             CapabilitySpec::ProcessSpawn {
+                allowed_program_handles,
                 allow_network: true,
-                ..
-            }
+            } if authorizes_lsp_program_handle(allowed_program_handles)
         )
     });
     if !has_network_spawn {
         return Err(LspError::CapabilityDenied {
             op: "lsp".to_owned(),
-            reason:
-                "invocation lacks granted `ProcessSpawn` with `allow_network: true` for unconfined LSP server"
-                    .to_owned(),
+            reason: format!(
+                "invocation lacks granted `ProcessSpawn` for `{LSP_SERVER_PROGRAM_HANDLE}` with `allow_network: true` for unconfined LSP server"
+            ),
         });
     }
     let has_host_fs_write = granted.iter().any(|capability| {
@@ -551,9 +567,10 @@ fn check_unconfined_grants(granted: &[CapabilitySpec]) -> Result<(), LspError> {
             capability,
             CapabilitySpec::FsWrite {
                 root_handle,
-                subpath: None,
+                subpath,
                 max_write_bytes: None,
             } if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+                && subpath.as_ref().is_none_or(RelativeResourcePath::is_root)
         )
     });
     if !has_host_fs_write {

@@ -6,7 +6,7 @@
 use std::process::ExitStatus;
 
 use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked, TreeSlot};
-use oms_contracts::{AuthorizationDomain, CapabilitySpec, SessionId};
+use oms_contracts::{AuthorizationDomain, CapabilitySpec, ResourceHandleId, SessionId};
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
     delegate_capabilities,
@@ -19,6 +19,13 @@ pub const LSP_SERVER_PROGRAM_HANDLE: &str = "lsp-server";
 
 /// Canonical workspace root handle in `oms-module.toml` and `ToolDescriptor`.
 pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
+
+/// Whether `allowed_program_handles` authorizes launching the language server (`lsp-server`).
+pub(crate) fn authorizes_lsp_program_handle(allowed_program_handles: &[ResourceHandleId]) -> bool {
+    allowed_program_handles
+        .iter()
+        .any(|handle| handle.as_str() == LSP_SERVER_PROGRAM_HANDLE)
+}
 
 /// Minimum [`CapabilitySet`] required to spawn and query a workspace-scoped language server:
 /// `fs_read = true` + `process_spawn = true` on `workspace_scope`, with `fs_write = false`,
@@ -103,6 +110,9 @@ pub(crate) fn admit_unconfined_lsp_capabilities(
 
 /// Convert a slice of [`CapabilitySpec`] grants from a [`oms_contracts::ToolInvocation`]
 /// into an [`oms_kernel::CapabilitySet`] anchored at `workspace_scope`.
+///
+/// Only `ProcessSpawn` grants authorizing [`LSP_SERVER_PROGRAM_HANDLE`] contribute
+/// `process_spawn` (and `network_connect` when `allow_network` is `true`).
 pub fn capability_set_from_specs(
     specs: &[CapabilitySpec],
     workspace_scope: ResourceScope,
@@ -121,12 +131,17 @@ pub fn capability_set_from_specs(
                 flags.fs_write = true;
                 has_any_resource = true;
             }
-            CapabilitySpec::ProcessSpawn { allow_network, .. } => {
-                flags.process_spawn = true;
-                if *allow_network {
-                    flags.network_connect = true;
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles,
+                allow_network,
+            } => {
+                if authorizes_lsp_program_handle(allowed_program_handles) {
+                    flags.process_spawn = true;
+                    if *allow_network {
+                        flags.network_connect = true;
+                    }
+                    has_any_resource = true;
                 }
-                has_any_resource = true;
             }
             CapabilitySpec::NetworkConnect { .. } => {
                 flags.network_connect = true;
