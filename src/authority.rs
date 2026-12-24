@@ -34,6 +34,18 @@ pub fn required_lsp_server_capabilities(workspace_scope: ResourceScope) -> Capab
     }
 }
 
+/// Minimum [`CapabilitySet`] required to spawn an unconfined (`CleanEnvProcess`) language server:
+/// `fs_read = true`, `fs_write = true`, `process_spawn = true`, and `network_connect = true` on
+/// `workspace_scope`, with `secret_use = false` and `delegate = false`.
+pub(crate) fn required_unconfined_lsp_server_capabilities(
+    workspace_scope: ResourceScope,
+) -> CapabilitySet {
+    let mut capabilities = required_lsp_server_capabilities(workspace_scope);
+    capabilities.flags.fs_write = true;
+    capabilities.flags.network_connect = true;
+    capabilities
+}
+
 /// Admit `requested` LSP capabilities against the 6-layer [`AuthorityLayers`] via
 /// [`oms_kernel::admit_capability`].
 pub fn admit_lsp_capabilities(
@@ -57,6 +69,35 @@ pub fn admit_lsp_capabilities(
     admit_capability(layers, &required).map_err(|_| LspError::CapabilityDenied {
         op: "lsp_admit".to_owned(),
         reason: "requested LSP workspace scope exceeds effective session authority".to_owned(),
+    })
+}
+
+/// Admit capabilities for an unconfined (`CleanEnvProcess`) language server against the 6-layer
+/// [`AuthorityLayers`] via [`oms_kernel::admit_capability`].
+pub(crate) fn admit_unconfined_lsp_capabilities(
+    layers: &AuthorityLayers,
+    workspace_scope: ResourceScope,
+) -> Result<CapabilitySet, LspError> {
+    admit_lsp_capabilities(layers, workspace_scope)?;
+    let eff = layers.effective();
+    if !eff.flags.fs_write {
+        return Err(LspError::CapabilityDenied {
+            op: "lsp_spawn".to_owned(),
+            reason: "effective authority lacks FsWrite capability for unconfined LSP server"
+                .to_owned(),
+        });
+    }
+    if !eff.flags.network_connect {
+        return Err(LspError::CapabilityDenied {
+            op: "lsp_spawn".to_owned(),
+            reason: "effective authority lacks NetworkConnect capability for unconfined LSP server"
+                .to_owned(),
+        });
+    }
+    let required = required_unconfined_lsp_server_capabilities(workspace_scope);
+    admit_capability(layers, &required).map_err(|_| LspError::CapabilityDenied {
+        op: "lsp_admit".to_owned(),
+        reason: "requested unconfined LSP authority exceeds effective session authority".to_owned(),
     })
 }
 
