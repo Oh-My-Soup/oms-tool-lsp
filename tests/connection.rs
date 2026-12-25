@@ -15,7 +15,7 @@ use oms_tool_lsp::{
     DEFAULT_LSP_REQUEST_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, Diagnostic,
     DiagnosticSeverity, DiagnosticsLedger, LSP_TOOL_ID, LspClientConfig, LspError, LspMuxClient,
     LspTool, LspToolConfig, LspWritethroughOptions, LspWritethroughService, Position, Range,
-    WorkspaceRoot, path_to_file_uri, read_lsp_frame, write_lsp_frame,
+    ReconcileOutcome, WorkspaceRoot, path_to_file_uri, read_lsp_frame, write_lsp_frame,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -881,4 +881,769 @@ async fn unversioned_pre_reopen_diagnostics_do_not_verify_reopened_writethrough(
         server.next_message().await.expect("didSave")["method"],
         "textDocument/didSave"
     );
+}
+
+fn sample_error_diagnostic_json(message: &str) -> Value {
+    json!({
+        "range": {
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 5 }
+        },
+        "severity": 1,
+        "message": message
+    })
+}
+
+#[tokio::test]
+async fn in_flight_pull_diagnostics_does_not_resurrect_after_did_close() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+
+    let (init_res, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    init_res.expect("initialize");
+
+    client
+        .did_open(
+            "closed_pull.rs",
+            Some("rust"),
+            "fn bad() { ERROR }".to_owned(),
+        )
+        .await
+        .expect("did_open");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+
+    let pull_client = Arc::clone(&client);
+    let pull_task =
+        tokio::spawn(async move { pull_client.diagnostics(Some("closed_pull.rs")).await });
+    let pull_req = server.next_message().await.expect("pull request");
+    assert_eq!(pull_req["method"], "textDocument/diagnostic");
+
+    // Close the document while textDocument/diagnostic is in flight.
+    assert!(client.did_close("closed_pull.rs").await.expect("did_close"));
+    assert_eq!(
+        server.next_message().await.expect("didClose")["method"],
+        "textDocument/didClose"
+    );
+
+    // Delayed server reply for the pre-close pull must not resurrect ledger entries.
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": pull_req["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("stale pre-close pull error")]
+            }
+        }))
+        .await;
+
+    let pulled = pull_task
+        .await
+        .expect("pull task join")
+        .expect("pull returns cleanly");
+    assert_eq!(pulled, [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]);
+    assert_eq!(
+        client.diagnostics(None).await.expect("all diagnostics"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    let status = client.status().await;
+    assert_eq!(status.open_document_count, 0);
+    assert_eq!(status.tracked_diagnostic_files, 0);
+    assert_eq!(status.total_errors, 0);
+
+    // Querying the closed non-disk URI again returns empty without issuing a pull RPC.
+    assert_eq!(
+        client
+            .diagnostics(Some("closed_pull.rs"))
+            .await
+            .expect("closed diagnostics"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+}
+
+#[tokio::test]
+async fn in_flight_pull_diagnostics_does_not_resurrect_after_disk_deletion_reconcile() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+    let file_path = server.workspace.path().join("deleted_pull.rs");
+    std::fs::write(&file_path, "fn bad() { ERROR }\n").expect("write deleted_pull.rs");
+
+    let (init_res, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    init_res.expect("initialize");
+
+    let pull_client = Arc::clone(&client);
+    let pull_task =
+        tokio::spawn(async move { pull_client.diagnostics(Some("deleted_pull.rs")).await });
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    let pull_req = server.next_message().await.expect("pull request");
+    assert_eq!(pull_req["method"], "textDocument/diagnostic");
+
+    // Delete the file from disk and reconcile while the pull RPC is in flight.
+    std::fs::remove_file(&file_path).expect("remove deleted_pull.rs");
+    assert_eq!(
+        client
+            .reconcile_file_from_disk("deleted_pull.rs")
+            .await
+            .expect("reconcile"),
+        ReconcileOutcome::Closed
+    );
+    assert_eq!(
+        server.next_message().await.expect("didClose")["method"],
+        "textDocument/didClose"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": pull_req["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("deleted file pull error")]
+            }
+        }))
+        .await;
+
+    let pulled = pull_task
+        .await
+        .expect("pull task join")
+        .expect("pull returns cleanly");
+    assert_eq!(pulled, [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]);
+    assert_eq!(
+        client.diagnostics(None).await.expect("all diagnostics"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    let status = client.status().await;
+    assert_eq!(status.open_document_count, 0);
+    assert_eq!(status.tracked_diagnostic_files, 0);
+    assert_eq!(status.total_errors, 0);
+}
+
+#[tokio::test]
+async fn in_flight_pull_diagnostics_does_not_resurrect_after_did_rename_files() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+
+    let (init_res, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    init_res.expect("initialize");
+
+    // Open document renamed while pull diagnostics is in flight.
+    client
+        .did_open("old_open_pull.rs", Some("rust"), "fn bad() {}".to_owned())
+        .await
+        .expect("did_open");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+
+    let pull_open_client = Arc::clone(&client);
+    let pull_open =
+        tokio::spawn(async move { pull_open_client.diagnostics(Some("old_open_pull.rs")).await });
+    let open_req = server.next_message().await.expect("open pull request");
+    assert_eq!(open_req["method"], "textDocument/diagnostic");
+
+    client
+        .did_rename_files("old_open_pull.rs", "new_open_pull.rs")
+        .await
+        .expect("rename open");
+    assert_eq!(
+        server.next_message().await.expect("didClose")["method"],
+        "textDocument/didClose"
+    );
+    assert_eq!(
+        server.next_message().await.expect("didRenameFiles")["method"],
+        "workspace/didRenameFiles"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": open_req["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("renamed open pull error")]
+            }
+        }))
+        .await;
+    assert_eq!(
+        pull_open.await.expect("join").expect("open pull"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+
+    // Unopened document renamed while pull diagnostics is in flight.
+    let pull_unopened_client = Arc::clone(&client);
+    let pull_unopened = tokio::spawn(async move {
+        pull_unopened_client
+            .diagnostics(Some("old_unopened_pull.rs"))
+            .await
+    });
+    let unopened_req = server.next_message().await.expect("unopened pull request");
+    assert_eq!(unopened_req["method"], "textDocument/diagnostic");
+
+    client
+        .did_rename_files("old_unopened_pull.rs", "new_unopened_pull.rs")
+        .await
+        .expect("rename unopened");
+    assert_eq!(
+        server.next_message().await.expect("didRenameFiles")["method"],
+        "workspace/didRenameFiles"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": unopened_req["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("renamed unopened pull error")]
+            }
+        }))
+        .await;
+    assert_eq!(
+        pull_unopened.await.expect("join").expect("unopened pull"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+
+    assert_eq!(
+        client.diagnostics(None).await.expect("all diagnostics"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    let status = client.status().await;
+    assert_eq!(status.tracked_diagnostic_files, 0);
+    assert_eq!(status.total_errors, 0);
+}
+
+#[tokio::test]
+async fn in_flight_pull_diagnostics_does_not_overwrite_newer_version_or_reopen() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+    let bumped_uri = path_to_file_uri(&server.workspace.path().join("bumped.rs"));
+
+    let (init_res, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    init_res.expect("initialize");
+
+    // 1. Version bump with newer v2 diagnostics already recorded: stale v1 pull must not overwrite v2.
+    client
+        .did_open("bumped.rs", Some("rust"), "fn bad() { ERROR }".to_owned())
+        .await
+        .expect("did_open");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+
+    let pull_v1_client = Arc::clone(&client);
+    let pull_v1 = tokio::spawn(async move { pull_v1_client.diagnostics(Some("bumped.rs")).await });
+    let req_v1 = server.next_message().await.expect("v1 pull request");
+    assert_eq!(req_v1["method"], "textDocument/diagnostic");
+
+    client
+        .did_change("bumped.rs", "fn clean() {}".to_owned(), None)
+        .await
+        .expect("did_change v2");
+    assert_eq!(
+        server.next_message().await.expect("didChange")["method"],
+        "textDocument/didChange"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": bumped_uri,
+                "version": 2,
+                "diagnostics": []
+            }
+        }))
+        .await;
+    let snap_v2 = client
+        .wait_for_diagnostics("bumped.rs", Some(2), DEADLINE)
+        .await
+        .expect("wait v2")
+        .expect("v2 snapshot");
+    assert_eq!(snap_v2.version, Some(2));
+    assert_eq!(snap_v2.error_count, 0);
+
+    // Delayed stale v1 pull reply arrives after v2 is already recorded.
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": req_v1["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("stale v1 pull error")]
+            }
+        }))
+        .await;
+    let pulled_v1 = pull_v1.await.expect("join v1").expect("v1 ok");
+    assert_eq!(pulled_v1, vec![snap_v2.clone()]);
+
+    let all_after_bump = client.diagnostics(None).await.expect("all diagnostics");
+    assert_eq!(all_after_bump, vec![snap_v2]);
+    assert_eq!(client.status().await.total_errors, 0);
+
+    // 2. Version bump before v2 reports: stale v1 pull must not pollute ledger at a higher update_seq.
+    client
+        .did_open("pending_v2.rs", Some("rust"), "fn bad() {}".to_owned())
+        .await
+        .expect("did_open pending_v2");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    let pull_pending_client = Arc::clone(&client);
+    let pull_pending =
+        tokio::spawn(async move { pull_pending_client.diagnostics(Some("pending_v2.rs")).await });
+    let req_pending = server.next_message().await.expect("pending pull");
+    assert_eq!(req_pending["method"], "textDocument/diagnostic");
+
+    client
+        .did_change("pending_v2.rs", "fn clean() {}".to_owned(), None)
+        .await
+        .expect("did_change pending_v2");
+    assert_eq!(
+        server.next_message().await.expect("didChange")["method"],
+        "textDocument/didChange"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": req_pending["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("stale pending v1 error")]
+            }
+        }))
+        .await;
+    assert_eq!(
+        pull_pending.await.expect("join pending").expect("ok"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    assert_eq!(client.status().await.total_errors, 0);
+
+    // 3. Close + reopen while v1 pull is in flight: stale v1 pull must not pollute reopened v2.
+    client
+        .did_open("reopened_pull.rs", Some("rust"), "fn bad() {}".to_owned())
+        .await
+        .expect("did_open reopened_pull");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    let pull_reopen_client = Arc::clone(&client);
+    let pull_reopen = tokio::spawn(async move {
+        pull_reopen_client
+            .diagnostics(Some("reopened_pull.rs"))
+            .await
+    });
+    let req_reopen = server.next_message().await.expect("reopen pull");
+    assert_eq!(req_reopen["method"], "textDocument/diagnostic");
+
+    assert!(client.did_close("reopened_pull.rs").await.expect("close"));
+    assert_eq!(
+        server.next_message().await.expect("didClose")["method"],
+        "textDocument/didClose"
+    );
+    let reopened = client
+        .did_open("reopened_pull.rs", Some("rust"), "fn clean() {}".to_owned())
+        .await
+        .expect("reopen");
+    assert_eq!(reopened.version, 2);
+    assert_eq!(
+        server.next_message().await.expect("reopen didOpen")["method"],
+        "textDocument/didOpen"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": req_reopen["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("pre-close v1 error")]
+            }
+        }))
+        .await;
+    assert_eq!(
+        pull_reopen.await.expect("join reopen").expect("ok"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    assert_eq!(client.status().await.total_errors, 0);
+}
+
+#[tokio::test]
+async fn pull_diagnostics_server_rpc_fallback_gates_closed_and_superseded_snapshots() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+
+    let (init_res, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    init_res.expect("initialize");
+
+    // A. Valid live published snapshot still serves as ServerRpc fallback while doc stays at v1.
+    let ok_uri = path_to_file_uri(&server.workspace.path().join("ok_fallback.rs"));
+    client
+        .did_open("ok_fallback.rs", Some("rust"), "fn warn() {}".to_owned())
+        .await
+        .expect("did_open");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": ok_uri,
+                "version": 1,
+                "diagnostics": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                    "severity": 2,
+                    "message": "live warning"
+                }]
+            }
+        }))
+        .await;
+    client
+        .wait_for_diagnostics("ok_fallback.rs", Some(1), DEADLINE)
+        .await
+        .expect("wait ok_fallback")
+        .expect("ok_fallback snap");
+
+    let (ok_fallback, ()) = tokio::join!(
+        client.diagnostics(Some("ok_fallback.rs")),
+        server.answer(
+            "textDocument/diagnostic",
+            json!({ "error": { "code": -32802, "message": "server busy" } }),
+        ),
+    );
+    let ok_fallback = ok_fallback.expect("valid published fallback succeeds");
+    assert_eq!(ok_fallback.len(), 1);
+    assert_eq!(ok_fallback[0].warning_count, 1);
+    assert_eq!(ok_fallback[0].version, Some(1));
+
+    // B. Concurrent did_close while pull RPC is in flight must fence the stale pre-close fallback.
+    let closed_uri = path_to_file_uri(&server.workspace.path().join("closed_fallback.rs"));
+    client
+        .did_open("closed_fallback.rs", Some("rust"), "fn bad() {}".to_owned())
+        .await
+        .expect("did_open closed_fallback");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": closed_uri,
+                "version": 1,
+                "diagnostics": [sample_error_diagnostic_json("pre-close published error")]
+            }
+        }))
+        .await;
+    client
+        .wait_for_diagnostics("closed_fallback.rs", Some(1), DEADLINE)
+        .await
+        .expect("wait closed_fallback")
+        .expect("closed_fallback snap");
+
+    let closed_pull_client = Arc::clone(&client);
+    let closed_pull = tokio::spawn(async move {
+        closed_pull_client
+            .diagnostics(Some("closed_fallback.rs"))
+            .await
+    });
+    let closed_req = server.next_message().await.expect("closed pull req");
+    assert_eq!(closed_req["method"], "textDocument/diagnostic");
+
+    assert!(client.did_close("closed_fallback.rs").await.expect("close"));
+    assert_eq!(
+        server.next_message().await.expect("didClose")["method"],
+        "textDocument/didClose"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": closed_req["id"],
+            "error": { "code": -32802, "message": "document closed" }
+        }))
+        .await;
+    let closed_err = closed_pull
+        .await
+        .expect("join closed_pull")
+        .expect_err("closed document must not fall back to stale pre-close snapshot");
+    assert!(matches!(
+        closed_err,
+        LspError::ServerRpc { code: -32802, .. }
+    ));
+    assert_eq!(client.status().await.total_errors, 0);
+
+    // C1. Concurrent version bump without v2 report must not fall back to stale v1 snapshot.
+    let stale_uri = path_to_file_uri(&server.workspace.path().join("stale_fallback.rs"));
+    client
+        .did_open("stale_fallback.rs", Some("rust"), "fn bad() {}".to_owned())
+        .await
+        .expect("did_open stale_fallback");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": stale_uri,
+                "version": 1,
+                "diagnostics": [sample_error_diagnostic_json("stale v1 published error")]
+            }
+        }))
+        .await;
+    client
+        .wait_for_diagnostics("stale_fallback.rs", Some(1), DEADLINE)
+        .await
+        .expect("wait stale_fallback")
+        .expect("stale_fallback snap");
+
+    let stale_pull_client = Arc::clone(&client);
+    let stale_pull = tokio::spawn(async move {
+        stale_pull_client
+            .diagnostics(Some("stale_fallback.rs"))
+            .await
+    });
+    let stale_req = server.next_message().await.expect("stale pull req");
+    assert_eq!(stale_req["method"], "textDocument/diagnostic");
+
+    client
+        .did_change("stale_fallback.rs", "fn clean() {}".to_owned(), None)
+        .await
+        .expect("did_change v2");
+    assert_eq!(
+        server.next_message().await.expect("didChange")["method"],
+        "textDocument/didChange"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": stale_req["id"],
+            "error": { "code": -32801, "message": "content modified" }
+        }))
+        .await;
+    let stale_err = stale_pull
+        .await
+        .expect("join stale_pull")
+        .expect_err("superseded v1 pull must not fall back to stale v1 snapshot");
+    assert!(matches!(
+        stale_err,
+        LspError::ServerRpc { code: -32801, .. }
+    ));
+
+    // C2. Concurrent version bump WITH fresh v2 published diagnostics returns the live v2 snapshot.
+    let fresh_uri = path_to_file_uri(&server.workspace.path().join("fresh_fallback.rs"));
+    client
+        .did_open("fresh_fallback.rs", Some("rust"), "fn bad() {}".to_owned())
+        .await
+        .expect("did_open fresh_fallback");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": fresh_uri,
+                "version": 1,
+                "diagnostics": [sample_error_diagnostic_json("old v1 error")]
+            }
+        }))
+        .await;
+    client
+        .wait_for_diagnostics("fresh_fallback.rs", Some(1), DEADLINE)
+        .await
+        .expect("wait fresh v1")
+        .expect("fresh v1 snap");
+
+    let fresh_pull_client = Arc::clone(&client);
+    let fresh_pull = tokio::spawn(async move {
+        fresh_pull_client
+            .diagnostics(Some("fresh_fallback.rs"))
+            .await
+    });
+    let fresh_req = server.next_message().await.expect("fresh pull req");
+    assert_eq!(fresh_req["method"], "textDocument/diagnostic");
+
+    client
+        .did_change("fresh_fallback.rs", "fn clean() {}".to_owned(), None)
+        .await
+        .expect("did_change fresh v2");
+    assert_eq!(
+        server.next_message().await.expect("didChange")["method"],
+        "textDocument/didChange"
+    );
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": fresh_uri,
+                "version": 2,
+                "diagnostics": []
+            }
+        }))
+        .await;
+    client
+        .wait_for_diagnostics("fresh_fallback.rs", Some(2), DEADLINE)
+        .await
+        .expect("wait fresh v2")
+        .expect("fresh v2 snap");
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": fresh_req["id"],
+            "error": { "code": -32801, "message": "content modified" }
+        }))
+        .await;
+    let fresh_snapshots = fresh_pull
+        .await
+        .expect("join fresh_pull")
+        .expect("fresh v2 fallback succeeds");
+    assert_eq!(fresh_snapshots.len(), 1);
+    assert_eq!(fresh_snapshots[0].version, Some(2));
+    assert_eq!(fresh_snapshots[0].error_count, 0);
+
+    // D. Unopened file renamed while pull RPC is in flight must fence pre-rename published fallback.
+    let renamed_unopened_uri =
+        path_to_file_uri(&server.workspace.path().join("renamed_unopened_fallback.rs"));
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": renamed_unopened_uri,
+                "diagnostics": [sample_error_diagnostic_json("pre-rename unopened error")]
+            }
+        }))
+        .await;
+    client
+        .wait_for_diagnostics("renamed_unopened_fallback.rs", None, DEADLINE)
+        .await
+        .expect("wait renamed_unopened")
+        .expect("renamed_unopened snap");
+
+    let renamed_pull_client = Arc::clone(&client);
+    let renamed_pull = tokio::spawn(async move {
+        renamed_pull_client
+            .diagnostics(Some("renamed_unopened_fallback.rs"))
+            .await
+    });
+    let renamed_req = server.next_message().await.expect("renamed pull req");
+    assert_eq!(renamed_req["method"], "textDocument/diagnostic");
+
+    client
+        .did_rename_files("renamed_unopened_fallback.rs", "renamed_unopened_dest.rs")
+        .await
+        .expect("rename unopened");
+    assert_eq!(
+        server.next_message().await.expect("didRenameFiles")["method"],
+        "workspace/didRenameFiles"
+    );
+
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": renamed_req["id"],
+            "error": { "code": -32802, "message": "renamed" }
+        }))
+        .await;
+    let renamed_err = renamed_pull
+        .await
+        .expect("join renamed_pull")
+        .expect_err("renamed unopened file must not fall back to pre-rename snapshot");
+    assert!(matches!(
+        renamed_err,
+        LspError::ServerRpc { code: -32802, .. }
+    ));
+}
+
+#[tokio::test]
+async fn in_flight_unopened_pull_diagnostics_does_not_mark_concurrent_did_open_as_reported() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+    let client = Arc::new(client);
+
+    let (init_res, ()) = tokio::join!(
+        client.initialize(),
+        server.start(json!({ "diagnosticProvider": {} })),
+    );
+    init_res.expect("initialize");
+
+    // Start pull diagnostics for an unopened URI (`request_version == None`).
+    let pull_client = Arc::clone(&client);
+    let pull_task =
+        tokio::spawn(async move { pull_client.diagnostics(Some("opened_mid_pull.rs")).await });
+    let pull_req = server.next_message().await.expect("unopened pull request");
+    assert_eq!(pull_req["method"], "textDocument/diagnostic");
+
+    // Open the document at v1 while the pre-open pull RPC is in flight.
+    let opened = client
+        .did_open(
+            "opened_mid_pull.rs",
+            Some("rust"),
+            "fn clean() {}".to_owned(),
+        )
+        .await
+        .expect("did_open");
+    assert_eq!(opened.version, 1);
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+
+    // Delayed pre-open pull reply must not be recorded as a fresh report for v1.
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": pull_req["id"],
+            "result": {
+                "kind": "full",
+                "items": [sample_error_diagnostic_json("pre-open stale error")]
+            }
+        }))
+        .await;
+    let pulled = pull_task.await.expect("join").expect("ok");
+    assert_eq!(pulled, [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]);
+    assert_eq!(
+        client.diagnostics(None).await.expect("all diagnostics"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    assert_eq!(client.status().await.total_errors, 0);
 }
