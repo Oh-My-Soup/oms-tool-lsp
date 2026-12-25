@@ -4,7 +4,9 @@ use std::{path::PathBuf, time::Duration};
 
 use oms_kernel::{AuthorityLayers, CapabilitySet, ResourceScope};
 
-use crate::{framing::DEFAULT_MAX_FRAME_BYTES, mux::DEFAULT_LSP_REQUEST_TIMEOUT};
+use crate::{
+    catalog::DiscoveredServer, framing::DEFAULT_MAX_FRAME_BYTES, mux::DEFAULT_LSP_REQUEST_TIMEOUT,
+};
 
 /// Execution backend mode for language server subprocesses spawned by [`LspTool`](super::LspTool).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +72,10 @@ pub struct LspToolConfig {
     /// starts and queries. Starting an unconfined (`CleanEnvProcess`) server always requires
     /// explicit full invocation grants regardless of this flag.
     pub require_invocation_grants: bool,
+    /// Additional LSP method names permitted for `request` beyond
+    /// [`crate::DEFAULT_ALLOWED_RAW_LSP_METHODS`] (still subject to
+    /// [`crate::DENIED_RAW_LSP_METHODS`]).
+    pub extra_allowed_raw_methods: Vec<String>,
 }
 
 impl LspToolConfig {
@@ -87,6 +93,7 @@ impl LspToolConfig {
             parent_capabilities: None,
             authority_layers: None,
             require_invocation_grants: false,
+            extra_allowed_raw_methods: Vec::new(),
         }
     }
 
@@ -151,6 +158,28 @@ impl LspToolConfig {
     /// Require explicit capability grants on every `ToolInvocation`.
     pub fn with_require_invocation_grants(mut self, require: bool) -> Self {
         self.require_invocation_grants = require;
+        self
+    }
+
+    /// Allow additional safe LSP method names for raw `request` calls.
+    pub fn with_extra_allowed_raw_methods<I, S>(mut self, methods: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_allowed_raw_methods
+            .extend(methods.into_iter().map(Into::into));
+        self
+    }
+
+    /// Add all resolved servers from [`crate::discover_workspace_servers`] using the configured
+    /// [`Self::execution_mode`].
+    pub fn with_discovered_servers(mut self, discovered: &[DiscoveredServer]) -> Self {
+        for server in discovered {
+            if let Some(lang_server) = server.to_language_server(self.execution_mode) {
+                self.language_servers.push(lang_server);
+            }
+        }
         self
     }
 }

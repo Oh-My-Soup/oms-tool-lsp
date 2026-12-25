@@ -5,6 +5,8 @@
 mod config;
 mod input;
 mod operations;
+mod schema;
+mod status;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,8 +27,15 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
 
-pub use self::config::{LanguageServer, LspExecutionMode, LspToolConfig};
-use self::input::{LspOp, LspToolInput};
+pub use self::{
+    config::{LanguageServer, LspExecutionMode, LspToolConfig},
+    status::{ConfiguredServerStatus, LspToolStatus},
+};
+use self::{
+    input::{LspOp, LspToolInput},
+    schema::lsp_tool_input_schema,
+    status::render_status_output,
+};
 use crate::{
     authority::{
         LSP_SERVER_PROGRAM_HANDLE, LspServerPrincipal, WORKSPACE_ROOT_HANDLE,
@@ -36,6 +45,7 @@ use crate::{
     },
     error::LspError,
     mux::{LspClientConfig, LspMuxClient},
+    types::{LspReloadResult, ReconcileSummary},
     uri::{WorkspaceRoot, infer_language_id},
 };
 
@@ -424,6 +434,9 @@ impl LspTool {
         let mut client_cfg = LspClientConfig::for_workspace(&self.config.workspace_dir);
         client_cfg.request_timeout = self.config.request_timeout;
         client_cfg.max_frame_bytes = self.config.max_frame_bytes;
+        client_cfg
+            .extra_allowed_raw_methods
+            .clone_from(&self.config.extra_allowed_raw_methods);
         if let Some(env) = &server.env {
             client_cfg.allowed_env.clone_from(env);
         }
@@ -619,7 +632,7 @@ fn capabilities_for_server_start(is_unconfined: bool, read: CapabilitySpec) -> V
 #[async_trait]
 impl Tool for LspTool {
     fn descriptor(&self) -> ToolDescriptor {
-        let mut description = "Query a workspace-confined LSP 3.17 language server (`initialize`, `did_open`, `did_change`, `diagnostics`, `hover`, `definition`, `references`, `document_symbols`, `workspace_symbols`, `code_action`, `rename`, `shutdown`). `rename` and `code_action` return immutable validated `WorkspaceEditProposal`s without mutating disk.".to_owned();
+        let mut description = "Query a workspace-confined LSP 3.17 language server (`initialize`, `did_open`, `did_change`, `diagnostics`, `hover`, `definition`, `type_definition`, `implementation`, `references`, `document_symbols`, `workspace_symbols`, `code_action`, `rename`, `rename_file`, `status`, `reload`, `capabilities`, `request`, `shutdown`). `rename`, `rename_file`, and `code_action` return immutable validated `WorkspaceEditProposal`s without mutating disk.".to_owned();
         let languages = self.language_names();
         if !languages.is_empty() {
             description.push_str(" Configured languages: ");
@@ -648,89 +661,7 @@ impl Tool for LspTool {
         ToolDescriptor {
             tool_id: LSP_TOOL_ID.to_owned(),
             description,
-            input_schema_json: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "op": {
-                        "type": "string",
-                        "enum": [
-                            "initialize",
-                            "did_open",
-                            "did_change",
-                            "diagnostics",
-                            "hover",
-                            "definition",
-                            "references",
-                            "document_symbols",
-                            "workspace_symbols",
-                            "code_action",
-                            "rename",
-                            "shutdown"
-                        ],
-                        "description": "LSP multiplexer operation to perform."
-                    },
-                    "uri": {
-                        "type": "string",
-                        "description": "Workspace-contained `file://` URI."
-                    },
-                    "file": {
-                        "type": "string",
-                        "description": "Workspace-relative file path (alternative to `uri`)."
-                    },
-                    "language_id": {
-                        "type": "string",
-                        "description": "LSP languageId for `did_open`. Also selects the server, by default from the file extension. Needed for calls without a file if several servers are configured."
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "Full document text for `did_open` or `did_change`."
-                    },
-                    "version": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional explicit monotonic document version for `did_change`."
-                    },
-                    "line": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "0-based line number for `hover`, `definition`, `references`, `code_action`, or `rename`."
-                    },
-                    "character": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "0-based character column."
-                    },
-                    "end_line": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional 0-based end line for `code_action` range."
-                    },
-                    "end_character": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional 0-based end character for `code_action` range."
-                    },
-                    "include_declaration": {
-                        "type": "boolean",
-                        "description": "Include declaration in `references` results (default true)."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Search query string for `workspace_symbols`."
-                    },
-                    "new_name": {
-                        "type": "string",
-                        "description": "Replacement identifier for `rename`."
-                    },
-                    "only": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional CodeActionKind filter list for `code_action`."
-                    }
-                },
-                "required": ["op"]
-            }),
+            input_schema_json: lsp_tool_input_schema(),
             scheduling_class: SchedulingClass::Read,
             conflict_footprint: None,
             approval_severity: ApprovalSeverity::Low,
@@ -748,11 +679,21 @@ impl Tool for LspTool {
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
         let input = LspToolInput::parse(arguments)?;
         let read = workspace_read_capability(self.target_subpath(&input)?);
-        if input.op == LspOp::Shutdown {
+        if matches!(input.op, LspOp::Shutdown | LspOp::Status) {
             return Ok(vec![read]);
         }
+        if input.op == LspOp::RenameFile {
+            let source = input.target_uri_or_file("rename_file")?;
+            let root = self.root.as_ref().ok_or_else(|| {
+                LspError::InvalidArgument("the workspace directory is not valid".to_owned())
+            })?;
+            let source_rel = root.relative_without_io(source)?;
+            let dest = input.rename_file_destination(&source_rel)?;
+            root.relative_without_io(&dest)?;
+        }
         let server_index = self.select_server(&input)?;
-        if self.is_running(server_index) {
+        let forces_restart = input.op == LspOp::Reload && input.restart == Some(true);
+        if !forces_restart && self.is_running(server_index) {
             return Ok(vec![read]);
         }
         self.servers
@@ -775,6 +716,12 @@ impl Tool for LspTool {
         }
 
         let input = LspToolInput::parse(&invocation.arguments_json)?;
+
+        if input.op == LspOp::Status {
+            self.authorize_query(&invocation)?;
+            let status = self.session_status(invocation.session_id).await?;
+            return Ok(render_status_output(&status));
+        }
 
         if input.op == LspOp::Shutdown {
             self.authorize_query(&invocation)?;
@@ -823,6 +770,11 @@ impl LspTool {
         ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         let server_index = self.select_server(&input)?;
+
+        if input.op == LspOp::Reload && input.restart == Some(true) {
+            return self.restart_server(invocation, server_index).await;
+        }
+
         let client = self.get_or_spawn_client(invocation, server_index).await?;
 
         // Ensure LSP session is initialized automatically before document/symbol requests.
@@ -839,5 +791,44 @@ impl LspTool {
             .await?;
 
         operations::run_operation(&client, input).await
+    }
+
+    async fn restart_server(
+        &self,
+        invocation: &ToolInvocation,
+        server_index: usize,
+    ) -> Result<ToolOutput, SdkError> {
+        let execution_mode = self.execution_mode_for(server_index);
+        self.authorize_invocation(invocation, execution_mode)?;
+        let previous = {
+            let mut sessions = self.sessions.lock().await;
+            sessions.check_active(invocation.session_id)?;
+            sessions
+                .clients
+                .remove(&(invocation.session_id, server_index))
+        };
+        if let Some(old_client) = previous {
+            shutdown_clients([old_client]).await?;
+        }
+        let client = self.get_or_spawn_client(invocation, server_index).await?;
+        let init = client.initialize().await?;
+        let reloaded = LspReloadResult {
+            server_name: init.server_name.clone(),
+            method: "restart".to_owned(),
+            restarted: true,
+            reconciled: ReconcileSummary::default(),
+        };
+        let label = init.server_name.as_deref().unwrap_or("unknown-lsp-server");
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: format!("Restarted LSP server `{label}`."),
+            }],
+            details_json: json!({
+                "op": "reload",
+                "reload": reloaded,
+            }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
     }
 }

@@ -13,6 +13,7 @@ mod connection;
 mod diagnostics;
 mod documents;
 mod queries;
+mod raw_request;
 
 use std::{
     collections::BTreeMap,
@@ -39,11 +40,19 @@ use tokio::{
 };
 
 use self::connection::{BoxAsyncWrite, Connection, ConnectionFault};
-pub use self::{documents::OpenDocumentState, queries::DocumentSymbolsResult};
+pub use self::{
+    documents::OpenDocumentState,
+    queries::DocumentSymbolsResult,
+    raw_request::{
+        DEFAULT_ALLOWED_RAW_LSP_METHODS, DENIED_RAW_LSP_METHODS, MAX_RAW_METHOD_LEN,
+        MAX_RAW_REQUEST_PAYLOAD_BYTES, is_allowed_raw_lsp_method, validate_raw_lsp_method,
+    },
+};
 use crate::{
     authority::LspServerPrincipal,
     error::LspError,
     framing::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES},
+    types::{LspCapabilitiesSummary, LspClientState, LspClientStatus, LspReloadResult},
     uri::WorkspaceRoot,
 };
 
@@ -76,6 +85,9 @@ pub struct LspClientConfig {
     pub client_name: String,
     pub client_version: String,
     pub allowed_env: Vec<(String, String)>,
+    /// Additional LSP method names permitted for [`LspMuxClient::raw_request`] beyond
+    /// [`DEFAULT_ALLOWED_RAW_LSP_METHODS`] (still subject to [`DENIED_RAW_LSP_METHODS`]).
+    pub extra_allowed_raw_methods: Vec<String>,
 }
 
 impl LspClientConfig {
@@ -88,6 +100,7 @@ impl LspClientConfig {
             client_name: "oms-tool-lsp".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             allowed_env: default_sanitized_lsp_env(workspace_dir),
+            extra_allowed_raw_methods: Vec::new(),
         }
     }
 }
@@ -465,10 +478,17 @@ impl LspMuxClient {
                     "definition": {
                         "linkSupport": true
                     },
+                    "typeDefinition": {
+                        "linkSupport": true
+                    },
+                    "implementation": {
+                        "linkSupport": true
+                    },
                     "references": {},
                     "documentSymbol": {
                         "hierarchicalDocumentSymbolSupport": true
                     },
+                    "formatting": {},
                     "codeAction": {
                         "codeActionLiteralSupport": {
                             "codeActionKind": {
@@ -483,6 +503,10 @@ impl LspMuxClient {
                 "workspace": {
                     "workspaceFolders": true,
                     "symbol": {},
+                    "fileOperations": {
+                        "willRename": true,
+                        "didRename": true
+                    },
                     "workspaceEdit": {
                         "documentChanges": true,
                         "resourceOperations": ["create", "rename", "delete"]
@@ -515,6 +539,110 @@ impl LspMuxClient {
             server_version,
             capabilities,
             supports_pull_diagnostics,
+        })
+    }
+
+    /// Return a point-in-time status snapshot without spawning or sending any RPC traffic.
+    pub async fn status(&self) -> LspClientStatus {
+        let (handshake_state, server_name, server_version) = match &*self.handshake.lock().await {
+            Handshake::NotStarted => (LspClientState::NotInitialized, None, None),
+            Handshake::Interrupted => (LspClientState::Interrupted, None, None),
+            Handshake::Done(info) => (
+                LspClientState::Ready,
+                info.server_name.clone(),
+                info.server_version.clone(),
+            ),
+        };
+        let state = if self
+            .principal
+            .as_ref()
+            .is_some_and(|authority| authority.is_revoked())
+        {
+            LspClientState::Revoked
+        } else if self.shut_down.load(Ordering::SeqCst) {
+            LspClientState::ShutDown
+        } else if !self.connection.is_open() {
+            LspClientState::Disconnected
+        } else {
+            handshake_state
+        };
+
+        let open_document_count = self.open_docs.lock().await.len();
+        let (tracked_diagnostic_files, total_errors, total_warnings) = {
+            let snapshots = self.connection.lock_ledger().all_snapshots();
+            let mut errors: usize = 0;
+            let mut warnings: usize = 0;
+            for snap in &snapshots {
+                errors = errors.saturating_add(snap.error_count);
+                warnings = warnings.saturating_add(snap.warning_count);
+            }
+            (snapshots.len(), errors, warnings)
+        };
+
+        LspClientStatus {
+            state,
+            server_name,
+            server_version,
+            pid: self.pid,
+            open_document_count,
+            tracked_diagnostic_files,
+            total_errors,
+            total_warnings,
+        }
+    }
+
+    /// Query the negotiated LSP server capabilities (initializing idempotently if needed).
+    pub async fn capabilities(&self) -> Result<LspCapabilitiesSummary, LspError> {
+        let init = self.initialize().await?;
+        Ok(LspCapabilitiesSummary::from_initialize(
+            init.server_name,
+            init.server_version,
+            init.capabilities,
+        ))
+    }
+
+    /// Reload server workspace configuration and reconcile all open documents against disk.
+    ///
+    /// For `rust-analyzer`, attempts `rust-analyzer/reloadWorkspace` first and falls back to
+    /// `workspace/didChangeConfiguration` when the server replies `-32601` (Method Not Found).
+    pub async fn reload(&self, settings: Option<Value>) -> Result<LspReloadResult, LspError> {
+        let init = self.initialize().await?;
+        let is_rust_analyzer = init
+            .server_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("rust-analyzer"));
+
+        let method = if is_rust_analyzer {
+            match self
+                .send_request("rust-analyzer/reloadWorkspace", Value::Null)
+                .await
+            {
+                Ok(_) => "rust-analyzer/reloadWorkspace".to_owned(),
+                Err(LspError::ServerRpc { code: -32601, .. }) => {
+                    self.send_notification(
+                        "workspace/didChangeConfiguration",
+                        json!({ "settings": settings.unwrap_or_else(|| json!({})) }),
+                    )
+                    .await?;
+                    "workspace/didChangeConfiguration".to_owned()
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.send_notification(
+                "workspace/didChangeConfiguration",
+                json!({ "settings": settings.unwrap_or_else(|| json!({})) }),
+            )
+            .await?;
+            "workspace/didChangeConfiguration".to_owned()
+        };
+
+        let reconciled = self.reconcile_open_documents_from_disk().await?;
+        Ok(LspReloadResult {
+            server_name: init.server_name,
+            method,
+            restarted: false,
+            reconciled,
         })
     }
 

@@ -75,6 +75,7 @@ impl LspMuxClient {
             return Ok(self.connection.lock_ledger().all_snapshots());
         };
         let contained = self.workspace.resolve_contained(target)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let version = self
             .open_docs
             .lock()
