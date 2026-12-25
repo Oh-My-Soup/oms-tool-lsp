@@ -413,15 +413,18 @@ async fn build_raw_request_params(
     client: &LspMuxClient,
     input: &LspToolInput,
 ) -> Result<Value, LspError> {
-    if let Some(target) = input.target() {
-        client.reconcile_file_from_disk(target).await?;
+    if input.params.is_some() && input.payload.is_some() {
+        return Err(LspError::InvalidArgument(
+            "LSP `request` cannot specify both `params` and `payload`".to_owned(),
+        ));
+    }
+    if (input.params.is_some() || input.payload.is_some()) && input.target().is_some() {
+        return Err(LspError::InvalidArgument(
+            "LSP `request` cannot combine `file`/`uri` with explicit `params` or `payload`"
+                .to_owned(),
+        ));
     }
     if let Some(ref explicit_params) = input.params {
-        if input.payload.is_some() {
-            return Err(LspError::InvalidArgument(
-                "LSP `request` cannot specify both `params` and `payload`".to_owned(),
-            ));
-        }
         return Ok(explicit_params.clone());
     }
     if let Some(ref raw_payload) = input.payload {
@@ -430,6 +433,7 @@ async fn build_raw_request_params(
         });
     }
     if let Some(target) = input.target() {
+        client.reconcile_file_from_disk(target).await?;
         let contained = client.workspace().resolve_contained(target)?;
         if input.line.is_some() || input.symbol.is_some() || input.character.is_some() {
             let pos = input.resolve_position(client, target, "request").await?;

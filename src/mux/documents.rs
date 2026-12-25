@@ -154,7 +154,7 @@ impl LspMuxClient {
     pub async fn did_close(&self, uri_or_path: &str) -> Result<bool, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
         let mut docs = self.open_docs.lock().await;
-        if docs.remove(&contained.uri).is_none() {
+        if !docs.contains_key(&contained.uri) {
             return Ok(false);
         }
         let queued = self
@@ -163,6 +163,7 @@ impl LspMuxClient {
                 json!({ "textDocument": { "uri": contained.uri } }),
             )
             .await?;
+        docs.remove(&contained.uri);
         drop(docs);
         queued.written("textDocument/didClose").await?;
         Ok(true)
@@ -256,13 +257,13 @@ impl LspMuxClient {
                 if existing.disk_hash.is_none() {
                     return Ok(ReconcileOutcome::Unchanged);
                 }
-                docs.remove(&contained.uri);
                 let queued = self
                     .queue_notification(
                         "textDocument/didClose",
                         json!({ "textDocument": { "uri": contained.uri } }),
                     )
                     .await?;
+                docs.remove(&contained.uri);
                 drop(docs);
                 queued.written("textDocument/didClose").await?;
                 Ok(ReconcileOutcome::Closed)
@@ -478,4 +479,168 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(PRIME);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{
+        error::LspError,
+        mux::{LspClientConfig, LspMuxClient},
+        uri::WorkspaceRoot,
+    };
+
+    #[tokio::test]
+    async fn did_close_and_reconcile_preserve_open_doc_when_queueing_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("doc.rs");
+        std::fs::write(&file_path, "pub fn keep() {}\n").expect("write doc.rs");
+
+        let ws = WorkspaceRoot::new(tmp.path()).expect("workspace");
+        let (client_read, server_write) = tokio::io::duplex(4096);
+        let (client_write, mut server_read) = tokio::io::duplex(4096);
+
+        let mut cfg = LspClientConfig::for_workspace(tmp.path());
+        cfg.request_timeout = Duration::from_millis(200);
+        let client = LspMuxClient::from_streams(ws, client_read, client_write, None, cfg);
+
+        // Drain the initial didOpen written by reconcile_file_from_disk.
+        let drain_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let bytes_read = tokio::io::AsyncReadExt::read(&mut server_read, &mut buf)
+                .await
+                .expect("drain didOpen");
+            assert!(bytes_read > 0);
+            server_read
+        });
+        client
+            .reconcile_file_from_disk("doc.rs")
+            .await
+            .expect("initial open succeeds");
+        let server_read = drain_task.await.expect("drain task");
+        assert_eq!(client.document_version("doc.rs").await.unwrap(), Some(1));
+
+        // Drop server streams so subsequent queueing fails with TransportClosed.
+        drop(server_write);
+        drop(server_read);
+        tokio::task::yield_now().await;
+
+        let close_err = client
+            .did_close("doc.rs")
+            .await
+            .expect_err("did_close must fail when transport is closed");
+        assert!(
+            matches!(close_err, LspError::TransportClosed(_)),
+            "unexpected error: {close_err:?}"
+        );
+        assert_eq!(
+            client.document_version("doc.rs").await.unwrap(),
+            Some(1),
+            "open_docs must retain document when didClose was not queued"
+        );
+
+        // Delete file on disk: reconcile_file_from_disk tries to queue didClose and fails,
+        // so open_docs must STILL retain the document!
+        std::fs::remove_file(&file_path).expect("remove doc.rs");
+        let reconcile_err = client
+            .reconcile_file_from_disk("doc.rs")
+            .await
+            .expect_err("reconcile_file_from_disk must fail when didClose cannot be queued");
+        assert!(
+            matches!(reconcile_err, LspError::TransportClosed(_)),
+            "unexpected error: {reconcile_err:?}"
+        );
+        assert_eq!(
+            client.document_version("doc.rs").await.unwrap(),
+            Some(1),
+            "open_docs must retain document when reconcile didClose was not queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn did_close_preserves_open_doc_when_principal_is_revoked() {
+        use std::sync::Arc;
+
+        use oms_contracts::{AuthorizationDomain, SessionId};
+        use oms_kernel::ResourceScope;
+
+        use crate::authority::{
+            LSP_SERVER_PROGRAM_HANDLE, LspServerPrincipal, required_lsp_server_capabilities,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("revoked.rs");
+        std::fs::write(&file_path, "pub fn ok() {}\n").expect("write revoked.rs");
+
+        let ws = WorkspaceRoot::new(tmp.path()).expect("workspace");
+        let (client_read, _server_write) = tokio::io::duplex(4096);
+        let (client_write, mut server_read) = tokio::io::duplex(4096);
+
+        let requested = required_lsp_server_capabilities(ResourceScope::Single(1));
+        let mut parent = requested;
+        parent.flags.delegate = true;
+        let domain = AuthorizationDomain::new("oms-tool-lsp-doc-test").expect("domain");
+        let principal = Arc::new(
+            LspServerPrincipal::attenuate(
+                LSP_SERVER_PROGRAM_HANDLE,
+                SessionId::initial(),
+                domain,
+                parent,
+                requested,
+            )
+            .expect("attenuate"),
+        );
+
+        let client = LspMuxClient::from_streams(
+            ws,
+            client_read,
+            client_write,
+            Some(Arc::clone(&principal)),
+            LspClientConfig::for_workspace(tmp.path()),
+        );
+
+        let drain_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let bytes_read = tokio::io::AsyncReadExt::read(&mut server_read, &mut buf)
+                .await
+                .expect("drain didOpen");
+            assert!(bytes_read > 0);
+            server_read
+        });
+        client
+            .reconcile_file_from_disk("revoked.rs")
+            .await
+            .expect("open succeeds");
+        let _server_read = drain_task.await.expect("drain task");
+        assert_eq!(
+            client.document_version("revoked.rs").await.unwrap(),
+            Some(1)
+        );
+
+        principal.revoke_parent().await.expect("revoke");
+
+        let close_err = client
+            .did_close("revoked.rs")
+            .await
+            .expect_err("revoked did_close must fail");
+        assert!(matches!(close_err, LspError::Revoked { .. }));
+        assert_eq!(
+            client.document_version("revoked.rs").await.unwrap(),
+            Some(1),
+            "open_docs must retain document when revoked did_close fails before queueing"
+        );
+
+        std::fs::remove_file(&file_path).expect("remove revoked.rs");
+        let reconcile_err = client
+            .reconcile_file_from_disk("revoked.rs")
+            .await
+            .expect_err("revoked reconcile didClose must fail");
+        assert!(matches!(reconcile_err, LspError::Revoked { .. }));
+        assert_eq!(
+            client.document_version("revoked.rs").await.unwrap(),
+            Some(1),
+            "open_docs must retain document when revoked reconcile didClose fails before queueing"
+        );
+    }
 }

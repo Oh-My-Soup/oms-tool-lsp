@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeSet,
     env,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError, glob_match};
@@ -458,14 +458,23 @@ fn build_search_dirs(
     dirs
 }
 
-/// Resolve a bare executable name across `search_dirs`, checking platform executable extensions.
+/// Resolve a bare executable name across absolute directories in `search_dirs`, checking
+/// platform executable extensions. Non-absolute `PATH` entries (such as `""` or `"."`) are
+/// skipped so commands are never resolved relative to the current working directory.
 pub(crate) fn resolve_command_in_dirs(command: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let candidate_path = Path::new(command);
     if candidate_path.is_absolute() {
         return is_executable_file(candidate_path).then(|| candidate_path.to_path_buf());
     }
+    let mut components = candidate_path.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return None;
+    }
 
     for dir in search_dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
         let direct = dir.join(command);
         if is_executable_file(&direct) {
             return Some(direct);
@@ -498,5 +507,79 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_command_in_dirs_skips_relative_and_empty_path_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let abs_bin = tmp.path().join("abs-bin");
+        std::fs::create_dir_all(&abs_bin).expect("mkdir abs-bin");
+
+        let exe_name = if cfg!(windows) {
+            "sample-tool.exe"
+        } else {
+            "sample-tool"
+        };
+        let abs_exe = abs_bin.join(exe_name);
+        std::fs::write(&abs_exe, b"bin").expect("write abs_exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&abs_exe, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+
+        // Empty and relative search directories must be ignored completely.
+        let relative_only = vec![
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("./target"),
+            PathBuf::from("relative/bin"),
+        ];
+        assert_eq!(resolve_command_in_dirs("Cargo.toml", &relative_only), None);
+        assert_eq!(resolve_command_in_dirs("sample-tool", &relative_only), None);
+
+        // Multi-component relative command names must be rejected even with an absolute search dir.
+        assert_eq!(
+            resolve_command_in_dirs("./sample-tool", std::slice::from_ref(&abs_bin)),
+            None
+        );
+        assert_eq!(
+            resolve_command_in_dirs("../abs-bin/sample-tool", std::slice::from_ref(&abs_bin)),
+            None
+        );
+
+        // Absolute search dir after skipped relative entries resolves cleanly.
+        let mixed = vec![PathBuf::new(), PathBuf::from("."), abs_bin];
+        assert_eq!(
+            resolve_command_in_dirs("sample-tool", &mixed),
+            Some(abs_exe)
+        );
+
+        // If the current test binary lives beneath CWD, verify its relative parent is skipped
+        // while its absolute parent resolves.
+        if let (Ok(cwd), Ok(exe)) = (env::current_dir(), env::current_exe()) {
+            if let (Some(abs_parent), Some(file_name)) =
+                (exe.parent(), exe.file_name().and_then(|name| name.to_str()))
+            {
+                if let Ok(rel_parent) = abs_parent.strip_prefix(&cwd) {
+                    if !rel_parent.as_os_str().is_empty() {
+                        assert_eq!(
+                            resolve_command_in_dirs(file_name, &[rel_parent.to_path_buf()]),
+                            None
+                        );
+                        assert_eq!(
+                            resolve_command_in_dirs(file_name, &[abs_parent.to_path_buf()]),
+                            Some(exe)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

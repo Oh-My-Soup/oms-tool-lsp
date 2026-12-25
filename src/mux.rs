@@ -40,6 +40,7 @@ use tokio::{
 };
 
 use self::connection::{BoxAsyncWrite, Connection, ConnectionFault};
+pub(crate) use self::raw_request::validate_raw_request_params;
 pub use self::{
     documents::OpenDocumentState,
     queries::DocumentSymbolsResult,

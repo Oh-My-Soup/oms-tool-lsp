@@ -64,16 +64,7 @@ impl WorkspaceRoot {
     pub fn resolve_contained(&self, raw_uri_or_path: &str) -> Result<ContainedUri, LspError> {
         let trimmed =
             check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
-        let path = if let Some(rest) = trimmed.strip_prefix("file://") {
-            parse_file_uri_body(trimmed, rest)?
-        } else if trimmed.contains("://") {
-            return Err(LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: "only `file://` URIs are permitted".to_owned(),
-            });
-        } else {
-            PathBuf::from(trimmed)
-        };
+        let path = parse_uri_or_path(raw_uri_or_path, trimmed)?;
         let contained = self
             .boundary
             .resolve(&path)
@@ -94,10 +85,7 @@ impl WorkspaceRoot {
     pub fn relative_without_io(&self, raw_uri_or_path: &str) -> Result<String, LspError> {
         let text =
             check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
-        let path = match text.strip_prefix("file://") {
-            Some(rest) => parse_file_uri_body(text, rest)?,
-            None => PathBuf::from(text),
-        };
+        let path = parse_uri_or_path(raw_uri_or_path, text)?;
         self.boundary
             .relative_without_io(&path)
             .map(|relative| components_to_slash_string(&relative))
@@ -200,6 +188,26 @@ pub fn file_uri_to_path(uri: &str) -> Result<PathBuf, LspError> {
         });
     };
     parse_file_uri_body(uri, rest)
+}
+
+/// Returns `true` when `text` begins with the RFC 3986 `file:` URI scheme in any ASCII case.
+pub(crate) fn has_file_scheme(text: &str) -> bool {
+    text.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+}
+
+fn parse_uri_or_path(raw_uri_or_path: &str, trimmed: &str) -> Result<PathBuf, LspError> {
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        parse_file_uri_body(trimmed, rest)
+    } else if has_file_scheme(trimmed) || trimmed.contains("://") {
+        Err(LspError::OutsideWorkspace {
+            target: raw_uri_or_path.to_owned(),
+            reason: "only canonical lowercase `file://` URIs are permitted".to_owned(),
+        })
+    } else {
+        Ok(PathBuf::from(trimmed))
+    }
 }
 
 fn parse_file_uri_body(full_uri: &str, after_scheme: &str) -> Result<PathBuf, LspError> {

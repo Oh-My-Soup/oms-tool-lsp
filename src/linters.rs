@@ -12,8 +12,8 @@ use std::{
 };
 
 use oms_confinement::{
-    CaptureEnd, ConfinementPolicy, StdioConfig, StdioMode, capture_output, spawn_clean_env,
-    spawn_confined_with_stdio,
+    CaptureEnd, CapturedOutput, ConfinementPolicy, ProcessTree, StdioConfig, StdioMode,
+    capture_output, spawn_clean_env, spawn_confined_with_stdio,
 };
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_platform_user::canonicalize;
@@ -305,14 +305,27 @@ impl BiomeAdapter {
                 timeout_ms: u64::try_from(self.config.timeout.as_millis()).unwrap_or(u64::MAX),
             });
         }
-        if run.exit_code == Some(0) && !run.truncated {
-            let formatted = String::from_utf8(run.stdout).map_err(|error| {
-                LspError::Protocol(format!("biome format produced non-UTF-8 output: {error}"))
-            })?;
-            Ok(formatted)
-        } else {
-            Ok(content.to_owned())
+        if run.truncated {
+            return Err(LspError::Protocol(format!(
+                "biome format output exceeded max_output_bytes ({} bytes)",
+                self.config.max_output_bytes
+            )));
         }
+        if run.exit_code != Some(0) {
+            let detail = bounded_stderr_snippet(&run.stderr, 512);
+            let reason = match (run.exit_code, detail.is_empty()) {
+                (Some(code), false) => {
+                    format!("biome format failed with exit code {code}: {detail}")
+                }
+                (Some(code), true) => format!("biome format failed with exit code {code}"),
+                (None, false) => format!("biome format terminated without exit code: {detail}"),
+                (None, true) => "biome format terminated without exit code".to_owned(),
+            };
+            return Err(LspError::Io(reason));
+        }
+        String::from_utf8(run.stdout).map_err(|error| {
+            LspError::Protocol(format!("biome format produced non-UTF-8 output: {error}"))
+        })
     }
 }
 
@@ -629,6 +642,7 @@ pub fn parse_swiftlint_diagnostics_json(
 
 struct CliRunResult {
     stdout: Vec<u8>,
+    stderr: Vec<u8>,
     exit_code: Option<i32>,
     timed_out: bool,
     truncated: bool,
@@ -667,23 +681,17 @@ async fn run_cli_subprocess(
             if !config.extra_executable_paths.is_empty() {
                 policy = policy.with_executable_paths(config.extra_executable_paths.clone());
             }
-            let mut child = spawn_confined_with_stdio(&policy, args, stdio)?;
-            if let Some(payload) = stdin_payload {
-                if let Some(mut stdin) = child.take_stdin() {
-                    write_stdin_best_effort(&mut stdin, payload).await;
-                }
-            }
-            capture_output(
+            let child = spawn_confined_with_stdio(&policy, args, stdio)?;
+            capture_with_stdin(
                 child,
+                stdin_payload,
                 config.timeout,
                 config.max_output_bytes,
-                std::future::pending(),
             )
-            .await
-            .map_err(|error| LspError::Io(format!("CLI linter capture failed: {error}")))?
+            .await?
         }
         LspExecutionMode::CleanEnvProcess => {
-            let mut child = spawn_clean_env(
+            let child = spawn_clean_env(
                 &program,
                 args,
                 Some(&canon_workspace),
@@ -696,19 +704,13 @@ async fn run_cli_subprocess(
                     program.display()
                 ))
             })?;
-            if let Some(payload) = stdin_payload {
-                if let Some(mut stdin) = child.take_stdin() {
-                    write_stdin_best_effort(&mut stdin, payload).await;
-                }
-            }
-            capture_output(
+            capture_with_stdin(
                 child,
+                stdin_payload,
                 config.timeout,
                 config.max_output_bytes,
-                std::future::pending(),
             )
-            .await
-            .map_err(|error| LspError::Io(format!("CLI linter capture failed: {error}")))?
+            .await?
         }
     };
 
@@ -719,10 +721,62 @@ async fn run_cli_subprocess(
 
     Ok(CliRunResult {
         stdout: captured.stdout,
+        stderr: captured.stderr,
         exit_code,
         timed_out,
         truncated: captured.truncated,
     })
+}
+
+async fn capture_with_stdin<Child>(
+    mut child: Child,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<CapturedOutput, LspError>
+where
+    Child: AsMut<ProcessTree>,
+{
+    let stdin = child.as_mut().take_stdin();
+    let capture_fut = capture_output(child, timeout, max_output_bytes, std::future::pending());
+    match (stdin, stdin_payload) {
+        (Some(mut stdin_pipe), Some(payload)) => {
+            let write_fut = async move {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "capture_output enforces the same timeout deadline and reports TimedOut"
+                )]
+                let _ = tokio::time::timeout(
+                    timeout,
+                    write_stdin_best_effort(&mut stdin_pipe, payload),
+                )
+                .await;
+                drop(stdin_pipe);
+            };
+            tokio::pin!(capture_fut);
+            tokio::pin!(write_fut);
+            let mut write_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    captured = &mut capture_fut => {
+                        return captured.map_err(|error| {
+                            LspError::Io(format!("CLI linter capture failed: {error}"))
+                        });
+                    }
+                    () = &mut write_fut, if !write_done => {
+                        write_done = true;
+                    }
+                }
+            }
+        }
+        (maybe_stdin, _) => {
+            drop(maybe_stdin);
+            capture_fut
+                .await
+                .map_err(|error| LspError::Io(format!("CLI linter capture failed: {error}")))
+        }
+    }
 }
 
 async fn write_stdin_best_effort<W>(stdin: &mut W, payload: &[u8])
@@ -741,6 +795,20 @@ where
     let _ = stdin.shutdown().await;
 }
 
+fn bounded_stderr_snippet(stderr: &[u8], max_bytes: usize) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let prefix = trimmed.get(..end).unwrap_or("");
+    format!("{prefix}...")
+}
+
 pub(crate) fn resolve_cli_program(
     program: &Path,
     allowed_env: &[(String, String)],
@@ -754,17 +822,54 @@ pub(crate) fn resolve_cli_program(
         ));
     };
     let mut dirs = Vec::new();
+    let mut has_configured_path = false;
     for (key, value) in allowed_env {
         if key.eq_ignore_ascii_case("PATH") {
+            has_configured_path = true;
             dirs.extend(env::split_paths(value));
         }
     }
-    if let Some(env_path) = env::var_os("PATH") {
-        dirs.extend(env::split_paths(&env_path));
+    if !has_configured_path {
+        if let Some(env_path) = env::var_os("PATH") {
+            dirs.extend(env::split_paths(&env_path));
+        }
     }
     resolve_command_in_dirs(name, &dirs).ok_or_else(|| {
         LspError::Io(format!(
             "CLI executable `{name}` was not found in configured PATH"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_program_does_not_fall_back_to_ambient_path_when_allowed_env_specifies_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let empty_dir = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir empty-bin");
+
+        // `sh` on Unix or `cmd` on Windows exists in ambient PATH, but allowed_env restricts PATH
+        // to an empty directory, so resolution MUST NOT leak into ambient PATH.
+        let ambient_cmd = if cfg!(windows) { "cmd" } else { "sh" };
+        let restricted_env = vec![("PATH".to_owned(), empty_dir.to_string_lossy().into_owned())];
+        assert!(
+            resolve_cli_program(Path::new(ambient_cmd), &restricted_env).is_err(),
+            "explicit PATH in allowed_env must not append ambient PATH"
+        );
+
+        let empty_path_env = vec![("PATH".to_owned(), String::new())];
+        assert!(
+            resolve_cli_program(Path::new(ambient_cmd), &empty_path_env).is_err(),
+            "explicit empty PATH in allowed_env must not append ambient PATH"
+        );
+
+        // When allowed_env has no PATH key at all, ambient PATH is consulted.
+        let no_path_env = vec![("LANG".to_owned(), "C".to_owned())];
+        let resolved = resolve_cli_program(Path::new(ambient_cmd), &no_path_env)
+            .expect("falls back to ambient PATH only when allowed_env omits PATH");
+        assert!(resolved.is_absolute());
+    }
 }

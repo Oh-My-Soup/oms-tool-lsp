@@ -170,7 +170,7 @@ impl LspToolInput {
                 )
             })?;
 
-        if raw_dest.starts_with("file://")
+        if crate::uri::has_file_scheme(raw_dest)
             || raw_dest.contains('/')
             || raw_dest.contains('\\')
             || raw_dest.contains("://")

@@ -44,7 +44,10 @@ use crate::{
         required_unconfined_lsp_server_capabilities,
     },
     error::LspError,
-    mux::{LspClientConfig, LspMuxClient},
+    mux::{
+        LspClientConfig, LspMuxClient, MAX_RAW_REQUEST_PAYLOAD_BYTES, validate_raw_lsp_method,
+        validate_raw_request_params,
+    },
     types::{LspReloadResult, ReconcileSummary},
     uri::{WorkspaceRoot, infer_language_id},
 };
@@ -509,6 +512,9 @@ impl LspTool {
         &self,
         input: &LspToolInput,
     ) -> Result<Option<RelativeResourcePath>, LspError> {
+        if input.op == LspOp::Request && (input.params.is_some() || input.payload.is_some()) {
+            return Ok(None);
+        }
         let Some(target) = input.target() else {
             return Ok(None);
         };
@@ -518,6 +524,50 @@ impl LspTool {
         RelativeResourcePath::parse(root.relative_without_io(target)?)
             .map(Some)
             .map_err(|error| LspError::InvalidArgument(error.to_string()))
+    }
+
+    /// Validate raw `request` method allowlist, argument combinations, payload size, and
+    /// recursive workspace URI containment fail-closed BEFORE granting capabilities or spawning
+    /// a language server.
+    fn validate_raw_request_input(&self, input: &LspToolInput) -> Result<(), LspError> {
+        let method = input.raw_method()?;
+        validate_raw_lsp_method(method, &self.config.extra_allowed_raw_methods)?;
+
+        if input.params.is_some() && input.payload.is_some() {
+            return Err(LspError::InvalidArgument(
+                "LSP `request` cannot specify both `params` and `payload`".to_owned(),
+            ));
+        }
+        if (input.params.is_some() || input.payload.is_some()) && input.target().is_some() {
+            return Err(LspError::InvalidArgument(
+                "LSP `request` cannot combine `file`/`uri` with explicit `params` or `payload`"
+                    .to_owned(),
+            ));
+        }
+
+        let root = self.root.as_ref().ok_or_else(|| {
+            LspError::InvalidArgument("the workspace directory is not valid".to_owned())
+        })?;
+        let payload_limit = MAX_RAW_REQUEST_PAYLOAD_BYTES.min(self.config.max_frame_bytes);
+
+        if let Some(ref explicit_params) = input.params {
+            validate_raw_request_params(root, explicit_params, payload_limit)?;
+        } else if let Some(ref raw_payload) = input.payload {
+            if raw_payload.len() > payload_limit {
+                return Err(LspError::InvalidArgument(format!(
+                    "raw LSP request payload ({} bytes) exceeds limit ({payload_limit} bytes)",
+                    raw_payload.len()
+                )));
+            }
+            let parsed = serde_json::from_str::<Value>(raw_payload).map_err(|error| {
+                LspError::InvalidArgument(format!("invalid JSON in `payload`: {error}"))
+            })?;
+            validate_raw_request_params(root, &parsed, payload_limit)?;
+        } else if let Some(target) = input.target() {
+            root.resolve_contained(target)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -678,6 +728,9 @@ impl Tool for LspTool {
     /// unconfined server also gets the network and all files.
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
         let input = LspToolInput::parse(arguments)?;
+        if input.op == LspOp::Request {
+            self.validate_raw_request_input(&input)?;
+        }
         let read = workspace_read_capability(self.target_subpath(&input)?);
         if matches!(input.op, LspOp::Shutdown | LspOp::Status) {
             return Ok(vec![read]);
@@ -769,6 +822,9 @@ impl LspTool {
         input: LspToolInput,
         ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
+        if input.op == LspOp::Request {
+            self.validate_raw_request_input(&input)?;
+        }
         let server_index = self.select_server(&input)?;
 
         if input.op == LspOp::Reload && input.restart == Some(true) {

@@ -2,7 +2,10 @@
 
 use serde_json::Value;
 
-use crate::{error::LspError, uri::WorkspaceRoot};
+use crate::{
+    error::LspError,
+    uri::{WorkspaceRoot, has_file_scheme},
+};
 
 /// Maximum length of an LSP JSON-RPC method name accepted by `request`.
 pub const MAX_RAW_METHOD_LEN: usize = 128;
@@ -127,9 +130,9 @@ pub fn validate_raw_lsp_method(method: &str, extra_allowed: &[String]) -> Result
     Ok(())
 }
 
-/// Bound serialized payload size and verify that every `file://` URI or URI-named field inside
+/// Bound serialized payload size and verify that every `file:` URI or URI/path-named field inside
 /// `params` stays strictly contained within `workspace`.
-pub(super) fn validate_raw_request_params(
+pub(crate) fn validate_raw_request_params(
     workspace: &WorkspaceRoot,
     params: &Value,
     max_bytes: usize,
@@ -156,10 +159,30 @@ fn is_valid_method_syntax(method: &str) -> bool {
 }
 
 fn is_uri_key(key: &str) -> bool {
-    matches!(
-        key,
-        "uri" | "oldUri" | "newUri" | "targetUri" | "rootUri" | "documentUri"
-    )
+    let lower = key.to_ascii_lowercase();
+    lower == "uri"
+        || lower == "uris"
+        || lower.ends_with("uri")
+        || lower.ends_with("uris")
+        || matches!(
+            lower.as_str(),
+            "path"
+                | "paths"
+                | "filepath"
+                | "filepaths"
+                | "file_path"
+                | "file_paths"
+                | "rootpath"
+                | "root_path"
+                | "sourcepath"
+                | "source_path"
+                | "targetpath"
+                | "target_path"
+                | "oldpath"
+                | "old_path"
+                | "newpath"
+                | "new_path"
+        )
 }
 
 fn inspect_value_uris(
@@ -175,8 +198,13 @@ fn inspect_value_uris(
     }
     match value {
         Value::String(text) => {
-            if inside_uri_field || text.starts_with("file://") {
+            let trimmed = text.trim();
+            let stripped = text.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
+            if inside_uri_field || has_file_scheme(trimmed) || has_file_scheme(stripped) {
                 workspace.resolve_contained(text)?;
+                if stripped != trimmed {
+                    workspace.resolve_contained(stripped)?;
+                }
             }
         }
         Value::Array(items) => {
@@ -188,10 +216,74 @@ fn inspect_value_uris(
         Value::Object(map) => {
             let next_depth = depth.saturating_add(1);
             for (key, entry) in map {
+                let key_stripped =
+                    key.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
+                if has_file_scheme(key.trim()) || has_file_scheme(key_stripped) {
+                    workspace.resolve_contained(key)?;
+                    if key_stripped != key.trim() {
+                        workspace.resolve_contained(key_stripped)?;
+                    }
+                }
                 inspect_value_uris(workspace, entry, is_uri_key(key), next_depth)?;
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::uri::path_to_file_uri;
+
+    #[test]
+    fn raw_request_params_rejects_case_whitespace_single_slash_and_broad_uri_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceRoot::new(tmp.path()).expect("workspace");
+        let valid_uri = path_to_file_uri(&tmp.path().join("src/lib.rs"));
+
+        // Valid workspace-contained payload passes.
+        let valid = json!({
+            "textDocument": { "uri": valid_uri },
+            "uris": [valid_uri],
+            "fileUri": valid_uri,
+            "document_uri": valid_uri,
+            "path": "src/lib.rs"
+        });
+        validate_raw_request_params(&ws, &valid, MAX_RAW_REQUEST_PAYLOAD_BYTES)
+            .expect("contained params pass");
+
+        let bypass_cases = [
+            json!({ "textDocument": { "uri": "FILE:///etc/passwd" } }),
+            json!({ "extra": "FILE:///etc/passwd" }),
+            json!({ "extra": "File:///etc/passwd" }),
+            json!({ "extra": " file:///etc/passwd" }),
+            json!({ "extra": "\tfile:///etc/passwd\n" }),
+            json!({ "extra": "file:/etc/passwd" }),
+            json!({ "extra": "FILE:/etc/passwd" }),
+            json!({ "uris": [valid_uri, "file:///etc/passwd"] }),
+            json!({ "uris": ["/etc/passwd"] }),
+            json!({ "fileUri": "../escape.rs" }),
+            json!({ "sourceUri": "/etc/passwd" }),
+            json!({ "document_uri": "file:///etc/passwd" }),
+            json!({ "document_uri": "/etc/passwd" }),
+            json!({ "path": "/etc/passwd" }),
+            json!({ "path": "../escape.rs" }),
+            json!({ "path": "file:/etc/passwd" }),
+            json!({ "rootPath": "/etc" }),
+            json!({ "file:///etc/passwd": [] }),
+        ];
+
+        for payload in bypass_cases {
+            let err = validate_raw_request_params(&ws, &payload, MAX_RAW_REQUEST_PAYLOAD_BYTES)
+                .expect_err(&format!("bypass payload must be rejected: {payload}"));
+            assert!(
+                matches!(err, LspError::OutsideWorkspace { .. }),
+                "expected OutsideWorkspace for {payload}, got {err:?}"
+            );
+        }
+    }
 }
