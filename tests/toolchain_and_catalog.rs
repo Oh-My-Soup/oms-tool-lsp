@@ -12,7 +12,7 @@ use std::{
 use oms_tool_lsp::{
     BUILTIN_LSP_SERVERS, BiomeAdapter, CliLinterConfig, CliLinterKind, DiagnosticSeverity,
     LspError, LspExecutionMode, LspToolConfig, PatchedFileKind, Position, ProposedFileOperation,
-    Range, SwiftLintAdapter, TextEdit, ToolchainKind, WorkspaceDiagnosticsConfig,
+    Range, RawWorkspaceEdit, SwiftLintAdapter, TextEdit, ToolchainKind, WorkspaceDiagnosticsConfig,
     WorkspaceDiagnosticsRunner, WorkspaceEditProposal, WorkspaceRoot, apply_text_edits_to_string,
     apply_workspace_edit_proposal, builtin_servers_for_file, detect_workspace_cli_linters,
     discover_workspace_servers, lookup_builtin_server, parse_biome_diagnostics_json,
@@ -994,4 +994,268 @@ fn apply_workspace_edit_proposal_previews_without_mutation_and_rejects_invalid_o
         std::fs::read_to_string(src.join("keep.rs")).expect("read keep.rs"),
         "pub fn keep() {}\n"
     );
+}
+
+#[test]
+fn reserved_oms_metadata_targets_fail_closed_in_proposal_preview_and_apply() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    let oms_dir = tmp.path().join(".oms");
+    let oms_state = tmp.path().join(".oms-state");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::create_dir_all(&oms_dir).expect("mkdir .oms");
+    std::fs::create_dir_all(&oms_state).expect("mkdir .oms-state");
+    std::fs::write(src.join("keep.rs"), "pub fn keep() {}\n").expect("write keep.rs");
+    std::fs::write(oms_dir.join("config.toml"), "sandbox = true\n").expect("write .oms/config");
+    std::fs::write(tmp.path().join(".oms-meta.json"), "{}\n").expect("write .oms-meta.json");
+    std::fs::write(oms_state.join("policy.toml"), "strict = true\n").expect("write policy");
+
+    let ws = WorkspaceRoot::new(tmp.path()).expect("workspace root");
+    let keep_uri = path_to_file_uri(&src.join("keep.rs"));
+
+    // Non-reserved dotfiles remain permitted.
+    for allowed_rel in [".gitignore", ".omsrc", "src/oms_helper.rs"] {
+        let uri = path_to_file_uri(&tmp.path().join(allowed_rel));
+        ws.validate_edit_target_uri(&uri)
+            .unwrap_or_else(|err| panic!("expected `{allowed_rel}` to be allowed, got {err:?}"));
+    }
+
+    // Lexical reserved `.oms` and `.oms-*` targets must fail closed with ProtectedWorkspacePath.
+    let protected_rel_paths = [
+        ".oms/config.toml",
+        ".OMS/config.toml",
+        "nested/.oms/config.toml",
+        ".oms-meta.json",
+        ".oms-state/policy.toml",
+        ".OMS-cache/token.json",
+    ];
+    for rel in protected_rel_paths {
+        let uri = path_to_file_uri(&tmp.path().join(rel));
+        let direct_err = ws
+            .validate_edit_target_uri(&uri)
+            .expect_err(&format!("validate_edit_target_uri must reject `{rel}`"));
+        assert!(
+            matches!(direct_err, LspError::ProtectedWorkspacePath { .. }),
+            "expected ProtectedWorkspacePath for `{rel}`, got {direct_err:?}"
+        );
+
+        // `WorkspaceEditProposal::from_raw` rejects documentChanges and fallback changes map.
+        let raw_changes: RawWorkspaceEdit = serde_json::from_value(json!({
+            "changes": {
+                uri.clone(): [{
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    },
+                    "newText": "pwn = true\n"
+                }]
+            }
+        }))
+        .expect("parse raw edit");
+        assert!(matches!(
+            WorkspaceEditProposal::from_raw(&ws, &raw_changes),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ));
+
+        let raw_rename: RawWorkspaceEdit = serde_json::from_value(json!({
+            "documentChanges": [{
+                "kind": "rename",
+                "oldUri": keep_uri.clone(),
+                "newUri": uri.clone()
+            }]
+        }))
+        .expect("parse raw rename");
+        assert!(matches!(
+            WorkspaceEditProposal::from_raw(&ws, &raw_rename),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ));
+    }
+
+    // Percent-encoded `.oms` and `.oms-*` URIs must also fail closed with ProtectedWorkspacePath.
+    let root_uri = ws.root_uri();
+    for encoded_suffix in ["%2eoms/config.toml", ".oms%2dmeta.json"] {
+        let encoded_uri = format!("{root_uri}/{encoded_suffix}");
+        assert!(matches!(
+            ws.validate_edit_target_uri(&encoded_uri),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ));
+    }
+
+    // Multi-op proposal constructed directly: preview AND pre-commit validation must both fail
+    // closed with ProtectedWorkspacePath without touching `src/keep.rs` or `.oms/config.toml`.
+    for target_rel in [".oms/config.toml", ".oms-meta.json"] {
+        let target_uri = path_to_file_uri(&tmp.path().join(target_rel));
+        let mixed = WorkspaceEditProposal {
+            operations: vec![
+                ProposedFileOperation::TextEdits {
+                    uri: keep_uri.clone(),
+                    relative_path: "src/keep.rs".to_owned(),
+                    version: None,
+                    edits: vec![TextEdit {
+                        range: Range {
+                            start: Position {
+                                line: 0,
+                                character: 7,
+                            },
+                            end: Position {
+                                line: 0,
+                                character: 11,
+                            },
+                        },
+                        new_text: "mutated".to_owned(),
+                        insert_text_format: None,
+                    }],
+                },
+                ProposedFileOperation::TextEdits {
+                    uri: target_uri,
+                    relative_path: target_rel.to_owned(),
+                    version: None,
+                    edits: vec![TextEdit {
+                        range: Range {
+                            start: Position {
+                                line: 0,
+                                character: 0,
+                            },
+                            end: Position {
+                                line: 0,
+                                character: 0,
+                            },
+                        },
+                        new_text: "# tampered\n".to_owned(),
+                        insert_text_format: None,
+                    }],
+                },
+            ],
+            touched_files: vec![target_rel.to_owned(), "src/keep.rs".to_owned()],
+            total_text_edits: 2,
+        };
+
+        assert!(matches!(
+            preview_workspace_edit_proposal(&ws, &mixed),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ));
+        assert!(matches!(
+            apply_workspace_edit_proposal(&ws, &mixed),
+            Err(LspError::ProtectedWorkspacePath { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(src.join("keep.rs")).expect("read keep.rs"),
+            "pub fn keep() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(oms_dir.join("config.toml")).expect("read .oms/config.toml"),
+            "sandbox = true\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".oms-meta.json"))
+                .expect("read .oms-meta.json"),
+            "{}\n"
+        );
+    }
+
+    // Intra-workspace symlinks into `.oms` or `.oms-*` must be blocked canonically as well.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&oms_dir, tmp.path().join("alias_oms"))
+            .expect("symlink alias_oms");
+        std::os::unix::fs::symlink(
+            tmp.path().join(".oms-meta.json"),
+            tmp.path().join("alias_meta.json"),
+        )
+        .expect("symlink alias_meta");
+
+        for link_rel in ["alias_oms/config.toml", "alias_meta.json"] {
+            let link_uri = path_to_file_uri(&tmp.path().join(link_rel));
+            assert!(matches!(
+                ws.validate_edit_target_uri(&link_uri),
+                Err(LspError::ProtectedWorkspacePath { .. })
+            ));
+            let linked_proposal = WorkspaceEditProposal {
+                operations: vec![ProposedFileOperation::DeleteFile {
+                    uri: link_uri,
+                    relative_path: link_rel.to_owned(),
+                    recursive: false,
+                    ignore_if_not_exists: false,
+                }],
+                touched_files: vec![link_rel.to_owned()],
+                total_text_edits: 0,
+            };
+            assert!(matches!(
+                preview_workspace_edit_proposal(&ws, &linked_proposal),
+                Err(LspError::ProtectedWorkspacePath { .. })
+            ));
+            assert!(matches!(
+                apply_workspace_edit_proposal(&ws, &linked_proposal),
+                Err(LspError::ProtectedWorkspacePath { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_linter_adapters_safely_lint_and_format_leading_dash_filenames() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::write(ws.join("--write.ts"), "var x = 1;\n").expect("write --write.ts");
+    std::fs::write(ws.join("--config-path=custom.ts"), "var y = 2;\n")
+        .expect("write --config-path=custom.ts");
+    std::fs::write(ws.join("--fix.swift"), "let x = foo!\n").expect("write --fix.swift");
+
+    let root = WorkspaceRoot::new(&ws).expect("workspace root");
+
+    let mut biome_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, &ws)
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(CLI_MODE);
+    biome_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "biome".to_owned()));
+    let biome = BiomeAdapter::new(biome_cfg);
+
+    for filename in ["--write.ts", "--config-path=custom.ts"] {
+        let lint_disk = biome
+            .lint_file(&root, filename)
+            .await
+            .expect("biome lint_file with leading dash");
+        assert!(!lint_disk.incomplete);
+        assert_eq!(lint_disk.relative_path, filename);
+        assert_eq!(lint_disk.diagnostics.len(), 1);
+        assert_eq!(lint_disk.diagnostics[0].message, "Unexpected var");
+
+        let lint_stdin = biome
+            .lint_content(&root, filename, "const clean = 1;\n")
+            .await
+            .expect("biome lint_content with leading dash");
+        assert!(!lint_stdin.incomplete);
+        assert_eq!(lint_stdin.diagnostics, [] as [oms_tool_lsp::Diagnostic; 0]);
+
+        let formatted = biome
+            .format_content(&root, filename, "var z = 3;\n")
+            .await
+            .expect("biome format_content with leading dash");
+        assert_eq!(formatted, "const z = 3;\n");
+    }
+
+    let mut swift_cfg = CliLinterConfig::for_workspace(CliLinterKind::SwiftLint, &ws)
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(CLI_MODE);
+    swift_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "swiftlint".to_owned()));
+    let swiftlint = SwiftLintAdapter::new(swift_cfg);
+
+    let swift_disk = swiftlint
+        .lint_file(&root, "--fix.swift")
+        .await
+        .expect("swiftlint lint_file with leading dash");
+    assert!(!swift_disk.incomplete);
+    assert_eq!(swift_disk.relative_path, "--fix.swift");
+    assert_eq!(swift_disk.diagnostics.len(), 1);
+
+    let swift_stdin = swiftlint
+        .lint_content(&root, "--fix.swift", "let clean = 1\n")
+        .await
+        .expect("swiftlint lint_content with leading dash");
+    assert!(!swift_stdin.incomplete);
+    assert_eq!(swift_stdin.diagnostics, [] as [oms_tool_lsp::Diagnostic; 0]);
 }

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
 use oms_contracts::{
     BranchId, CapabilitySpec, ContentBlock, FsConstraints, HOST_FILESYSTEM_HANDLE, LogicalCallId,
@@ -16,11 +16,11 @@ use oms_sdk::{
 use oms_tool_lsp::{
     BiomeAdapter, CliLinterAdapter, CliLinterConfig, CliLinterKind, FormatStatus, LSP_TOOL_ID,
     LspCapabilityFeature, LspClientConfig, LspClientState, LspError, LspExecutionMode,
-    LspMuxClient, LspTool, LspToolConfig, LspWritethroughOptions, LspWritethroughService, Position,
-    ProposedFileOperation, ReconcileOutcome, apply_workspace_edit_proposal,
-    byte_offset_for_utf16_col, is_allowed_raw_lsp_method, parse_symbol_spec, path_to_file_uri,
-    resolve_symbol_column_in_line, resolve_symbol_position_in_text, utf16_col_for_byte_offset,
-    validate_raw_lsp_method,
+    LspMuxClient, LspTool, LspToolConfig, LspWritethroughOptions, LspWritethroughService,
+    MAX_WRITETHROUGH_DIAGNOSTICS, Position, ProposedFileOperation, ReconcileOutcome,
+    SwiftLintAdapter, apply_workspace_edit_proposal, byte_offset_for_utf16_col,
+    is_allowed_raw_lsp_method, parse_symbol_spec, path_to_file_uri, resolve_symbol_column_in_line,
+    resolve_symbol_position_in_text, utf16_col_for_byte_offset, validate_raw_lsp_method,
 };
 use serde_json::{Value, json};
 
@@ -1160,6 +1160,374 @@ async fn writethrough_service_reports_failed_format_status_when_biome_fails_or_t
         trunc_outcome.format_status
     );
     assert_eq!(trunc_outcome.final_content, "var x = 1;\n");
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn external_disk_deletion_and_recreation_clear_diagnostics_and_keep_versions_monotonic() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    let file_path = src.join("ephemeral.rs");
+    std::fs::write(&file_path, "pub fn first() { ERROR }\n").expect("write v1");
+
+    let client = Arc::new(
+        LspMuxClient::spawn_clean_env(
+            tmp.path(),
+            mock_lsp_server_bin(),
+            std::iter::empty::<&str>(),
+            None,
+            LspClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .expect("spawn mock lsp"),
+    );
+    client.initialize().await.expect("initialize");
+
+    // Open at v1 and bump to v2 with an error diagnostic.
+    assert_eq!(
+        client
+            .reconcile_file_from_disk("src/ephemeral.rs")
+            .await
+            .expect("reconcile v1"),
+        ReconcileOutcome::Opened { version: 1 }
+    );
+    std::fs::write(&file_path, "pub fn second() { ERROR }\n").expect("write v2");
+    assert_eq!(
+        client
+            .reconcile_file_from_disk("src/ephemeral.rs")
+            .await
+            .expect("reconcile v2"),
+        ReconcileOutcome::Changed { version: 2 }
+    );
+    let snap_v2 = client
+        .wait_for_diagnostics("src/ephemeral.rs", Some(2), Duration::from_secs(3))
+        .await
+        .expect("wait v2")
+        .expect("v2 snapshot");
+    assert_eq!(snap_v2.error_count, 1);
+
+    // Delete file on disk and reconcile: ledger and status counts must clear completely.
+    std::fs::remove_file(&file_path).expect("remove ephemeral.rs");
+    assert_eq!(
+        client
+            .reconcile_file_from_disk("src/ephemeral.rs")
+            .await
+            .expect("reconcile deleted"),
+        ReconcileOutcome::Closed
+    );
+    assert_eq!(
+        client.diagnostics(None).await.expect("all diagnostics"),
+        [] as [oms_tool_lsp::FileDiagnosticsSnapshot; 0]
+    );
+    let status_deleted = client.status().await;
+    assert_eq!(status_deleted.open_document_count, 0);
+    assert_eq!(status_deleted.tracked_diagnostic_files, 0);
+    assert_eq!(status_deleted.total_errors, 0);
+
+    // Recreate clean file on disk and reconcile: reopened version must be 3 (monotonic), with
+    // verified zero diagnostics.
+    std::fs::write(&file_path, "pub fn clean() -> i32 { 42 }\n").expect("recreate clean");
+    assert_eq!(
+        client
+            .reconcile_file_from_disk("src/ephemeral.rs")
+            .await
+            .expect("reconcile recreated"),
+        ReconcileOutcome::Opened { version: 3 }
+    );
+    let snap_v3 = client
+        .wait_for_diagnostics("src/ephemeral.rs", Some(3), Duration::from_secs(3))
+        .await
+        .expect("wait v3")
+        .expect("v3 snapshot");
+    assert_eq!(snap_v3.version, Some(3));
+    assert_eq!(snap_v3.error_count, 0);
+
+    // Delete again and reopen directly through LspWritethroughService: version advances to 4 and
+    // clean content is verified without stale errors.
+    std::fs::remove_file(&file_path).expect("remove again");
+    assert_eq!(
+        client
+            .reconcile_file_from_disk("src/ephemeral.rs")
+            .await
+            .expect("reconcile deleted again"),
+        ReconcileOutcome::Closed
+    );
+    let service = LspWritethroughService::new(Arc::clone(&client));
+    let wt = service
+        .format_and_diagnose_file(
+            "src/ephemeral.rs",
+            "pub fn fresh() -> i32 { 7 }\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("writethrough after delete");
+    assert_eq!(wt.document_version, Some(4));
+    assert!(wt.diagnostics_verified);
+    assert_eq!(wt.error_count, 0);
+    assert_eq!(wt.summary, "OK");
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn rename_file_rejects_reserved_oms_metadata_targets_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(src.join("app.rs"), "pub fn run() {}\n").expect("write app.rs");
+
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
+    );
+
+    for reserved_dest in [
+        ".oms/config.toml",
+        ".oms-meta.json",
+        ".oms-state/policy.toml",
+    ] {
+        let err = call_with_own_capabilities(
+            &tool,
+            json!({
+                "op": "rename_file",
+                "file": "src/app.rs",
+                "new_name": reserved_dest
+            }),
+        )
+        .await
+        .expect_err(&format!("renaming into `{reserved_dest}` must fail closed"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for `{reserved_dest}`, got {err:?}"
+        );
+    }
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn writethrough_service_lints_in_memory_formatted_and_unsaved_content_over_stdin() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    // Disk has stale `var x = 1;` error while formatting turns final_content into clean `const x = 1;`.
+    std::fs::write(src.join("reformatted.ts"), "var x = 1;\n").expect("write reformatted.ts");
+    // Disk has clean `const ok = 1;` while unsaved in-memory content introduces `var bad = 2;`.
+    std::fs::write(src.join("diverged.ts"), "const ok = 1;\n").expect("write diverged.ts");
+    // Disk has clean Swift while unsaved in-memory content introduces force unwrap.
+    std::fs::write(src.join("Diverged.swift"), "let ok = 1\n").expect("write Diverged.swift");
+
+    let client = Arc::new(
+        LspMuxClient::spawn_clean_env(
+            tmp.path(),
+            mock_lsp_server_bin(),
+            std::iter::empty::<&str>(),
+            None,
+            LspClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .expect("spawn mock lsp"),
+    );
+
+    let mut biome_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(SERVER_MODE);
+    biome_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "biome".to_owned()));
+
+    let mut swift_cfg = CliLinterConfig::for_workspace(CliLinterKind::SwiftLint, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(SERVER_MODE);
+    swift_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "swiftlint".to_owned()));
+
+    let service = LspWritethroughService::new(Arc::clone(&client))
+        .with_cli_linter(CliLinterAdapter::Biome(BiomeAdapter::new(biome_cfg)))
+        .with_cli_linter(CliLinterAdapter::SwiftLint(SwiftLintAdapter::new(
+            swift_cfg,
+        )));
+
+    // 1. Formatted content is linted in memory (0 errors), ignoring stale pre-format disk bytes!
+    let formatted_outcome = service
+        .format_and_diagnose_file(
+            "src/reformatted.ts",
+            "var x = 1;\n",
+            Some(LspWritethroughOptions {
+                enable_format: true,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("formatted writethrough");
+    assert_eq!(formatted_outcome.format_status, FormatStatus::Formatted);
+    assert_eq!(formatted_outcome.final_content, "const x = 1;\n");
+    assert!(formatted_outcome.diagnostics_verified);
+    assert_eq!(formatted_outcome.error_count, 0);
+    assert_eq!(formatted_outcome.summary, "OK");
+    // Disk still contains the pre-format content.
+    assert_eq!(
+        std::fs::read_to_string(src.join("reformatted.ts")).expect("read disk"),
+        "var x = 1;\n"
+    );
+
+    // 2. Unsaved TS error is detected even though on-disk bytes are clean.
+    let diverged_ts = service
+        .format_and_diagnose_file(
+            "src/diverged.ts",
+            "var bad = 2;\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("diverged ts writethrough");
+    assert!(diverged_ts.diagnostics_verified);
+    assert_eq!(diverged_ts.error_count, 1);
+    assert_eq!(diverged_ts.diagnostics[0].message, "Unexpected var");
+
+    // 3. Unsaved Swift error is detected via stdin even though on-disk Swift file is clean.
+    let diverged_swift = service
+        .format_and_diagnose_file(
+            "src/Diverged.swift",
+            "let x = foo!\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("diverged swift writethrough");
+    assert!(diverged_swift.diagnostics_verified);
+    assert_eq!(diverged_swift.error_count, 1);
+    assert_eq!(
+        diverged_swift.diagnostics[0].code,
+        Some(json!("force_unwrapping"))
+    );
+
+    // 4. Brand-new files not yet on disk are linted over stdin and verified cleanly.
+    let new_ts = service
+        .format_and_diagnose_file(
+            "src/brand_new.ts",
+            "var unsaved = 1;\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("brand new ts writethrough");
+    assert!(new_ts.diagnostics_verified);
+    assert_eq!(new_ts.error_count, 1);
+
+    let new_swift = service
+        .format_and_diagnose_file(
+            "src/BrandNew.swift",
+            "let clean = 42\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("brand new swift writethrough");
+    assert!(new_swift.diagnostics_verified);
+    assert_eq!(new_swift.error_count, 0);
+    assert_eq!(new_swift.summary, "OK");
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn writethrough_service_deduplicates_and_caps_fresh_messages_consistently() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let client = Arc::new(
+        LspMuxClient::spawn_clean_env(
+            tmp.path(),
+            mock_lsp_server_bin(),
+            std::iter::empty::<&str>(),
+            None,
+            LspClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .expect("spawn mock lsp"),
+    );
+
+    let mut biome_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(SERVER_MODE);
+    biome_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "biome".to_owned()));
+
+    let service = LspWritethroughService::new(Arc::clone(&client))
+        .with_cli_linter(CliLinterAdapter::Biome(BiomeAdapter::new(biome_cfg)));
+
+    // Duplicate diagnostics must collapse in both `diagnostics` and `fresh_messages`.
+    let dup_outcome = service
+        .format_and_diagnose_file(
+            "src/dup.ts",
+            "// DUPLICATE_DIAGNOSTIC\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("duplicate diagnostics writethrough");
+    assert_eq!(dup_outcome.diagnostics.len(), 1);
+    assert_eq!(dup_outcome.fresh_messages.len(), 1);
+
+    // High-volume diagnostics (> MAX_WRITETHROUGH_DIAGNOSTICS) must cap and deduplicate both lists.
+    let capped_outcome = service
+        .format_and_diagnose_file(
+            "src/many.ts",
+            "// MANY_DIAGNOSTICS\n",
+            Some(LspWritethroughOptions {
+                enable_format: false,
+                enable_diagnostics: true,
+                diagnostics_timeout: Duration::from_secs(3),
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("many diagnostics writethrough");
+    assert_eq!(
+        capped_outcome.diagnostics.len(),
+        MAX_WRITETHROUGH_DIAGNOSTICS
+    );
+    assert_eq!(
+        capped_outcome.fresh_messages.len(),
+        MAX_WRITETHROUGH_DIAGNOSTICS
+    );
+    let unique_messages: BTreeSet<&str> = capped_outcome
+        .fresh_messages
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(unique_messages.len(), capped_outcome.fresh_messages.len());
 
     client.shutdown().await.expect("shutdown");
 }
