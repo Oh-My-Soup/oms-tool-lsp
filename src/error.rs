@@ -1,4 +1,4 @@
-//! Typed error definitions for `oms-tool-lsp` (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, Phase 3).
+//! Typed error definitions for `oms-tool-lsp` (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 
 use oms_confinement::ConfinementError;
 use oms_contracts::SessionId;

@@ -103,8 +103,9 @@ impl LspToolInput {
         Ok(Position { line, character })
     }
 
-    /// Resolve a 0-based LSP [`Position`] from either Wave 1 (`line` + `character`) or Wave 2
-    /// (`symbol#N` with optional 1-based `line`, resolved in UTF-16 code units).
+    /// Resolve a 0-based LSP [`Position`] from either explicit coordinates (`line` + `character`)
+    /// or a symbol locator (`symbol#N` with optional 1-based `line`, resolved in UTF-16 code
+    /// units).
     pub(super) async fn resolve_position(
         &self,
         client: &LspMuxClient,

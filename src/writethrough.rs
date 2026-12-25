@@ -1,5 +1,5 @@
 //! Post-edit LSP writethrough service (`LspWritethroughService::format_and_diagnose_file`)
-//! ready for Wave 2C edit-tool integration.
+//! for edit-tool formatting and diagnostics integration.
 //!
 //! Coordinates optional formatting (dedicated CLI formatter or LSP `textDocument/formatting`),
 //! versioned `didOpen`/`didChange` + `didSave` synchronization, and bounded fresh diagnostics

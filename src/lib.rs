@@ -2,7 +2,7 @@
 //! with transitive capability attenuation, live [`DiagnosticsLedger`], immutable
 //! [`WorkspaceEditProposal`] validation, transactional confined edit application,
 //! workspace toolchain diagnostics, built-in server auto-discovery, CLI linter adapters,
-//! and post-edit writethrough for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, Phase 3).
+//! and post-edit writethrough for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]`

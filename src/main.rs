@@ -1,5 +1,5 @@
 //! `oms-tool-lsp` — Standalone confined Protobuf stdio RPC server binary
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 //!
 //! Performs zero filesystem I/O prior to tool invocation so `oms-store` zero-capability
 //! Landlock/seccomp handshake smoke-tests and `oms-runtime` `ConfinedRpc` work out of the box.

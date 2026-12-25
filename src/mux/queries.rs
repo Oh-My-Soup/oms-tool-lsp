@@ -476,7 +476,11 @@ impl LspMuxClient {
             }),
         )
         .await?;
-        self.connection.clear_diagnostics(&old_contained.uri);
+        let docs = self.open_docs.lock().await;
+        if !docs.contains_key(&old_contained.uri) {
+            self.connection.clear_diagnostics(&old_contained.uri);
+        }
+        drop(docs);
         Ok(())
     }
 

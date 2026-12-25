@@ -97,6 +97,13 @@ pub(super) struct DiagnosticsState {
     closed_versions: ClosedVersionTracker,
 }
 
+impl DiagnosticsState {
+    /// Explicit closed-document version floor for `uri`, if previously closed or renamed away.
+    pub(super) fn explicit_closed_version(&self, uri: &str) -> Option<i64> {
+        self.closed_versions.explicit_closed_version(uri)
+    }
+}
+
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
 type Answer = Result<Value, LspError>;
@@ -296,9 +303,12 @@ impl Connection {
         state.closed_versions.record_closed(uri, version);
     }
 
-    /// Remove any tracked diagnostics for `uri` (for example after a file is renamed away).
+    /// Remove any tracked diagnostics for `uri` and fence the URI against late pull responses
+    /// (for example after a file is renamed away).
     pub(super) fn clear_diagnostics(&self, uri: &str) {
-        self.lock_diagnostics().ledger.clear(uri);
+        let mut state = self.lock_diagnostics();
+        state.ledger.clear(uri);
+        state.closed_versions.record_closed(uri, 0);
     }
 
     /// Remove stale pre-open diagnostics for `uri` whose sequence is at or before `max_seq`.

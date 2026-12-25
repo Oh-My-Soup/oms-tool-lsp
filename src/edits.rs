@@ -143,9 +143,9 @@ pub fn preview_workspace_edit_proposal(
 
 /// Apply `proposal` transactionally through [`ConfinedRoot`] confined filesystem I/O.
 ///
-/// Phase 1 validates all URIs, text edits, file sizes, and preconditions before writing a single
-/// byte. Phase 2 commits atomically; if any filesystem step fails, all prior mutations are rolled
-/// back from pre-commit snapshots before the error is returned.
+/// The planning stage validates all URIs, text edits, file sizes, and preconditions before writing
+/// a single byte. The commit stage applies mutations atomically; if any filesystem step fails, all
+/// prior mutations are rolled back from pre-commit snapshots before the error is returned.
 pub fn apply_workspace_edit_proposal(
     workspace: &WorkspaceRoot,
     proposal: &WorkspaceEditProposal,
@@ -681,10 +681,10 @@ mod tests {
             total_text_edits: 1,
         };
 
-        // Phase 1 planning succeeds while `src/concurrent.rs` does not exist yet.
+        // Planning succeeds while `src/concurrent.rs` does not exist yet.
         let plan = plan_proposal(&ws, &root, &proposal).expect("plan succeeds");
 
-        // Concurrent writer creates `src/concurrent.rs` before Phase 2 commits.
+        // Concurrent writer creates `src/concurrent.rs` before commit runs.
         let concurrent_path = src.join("concurrent.rs");
         std::fs::write(&concurrent_path, "precious concurrent content\n")
             .expect("write concurrent");

@@ -1,5 +1,5 @@
 //! Integration & security tests for `oms-tool-lsp`
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
