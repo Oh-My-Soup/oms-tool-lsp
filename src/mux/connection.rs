@@ -42,10 +42,18 @@ const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// folding the lowest closed version into a monotonic fallback floor.
 const MAX_TRACKED_CLOSED_VERSIONS: usize = 4096;
 
-/// Bounded per-URI version floor tracker preserving monotonic document versions across close/reopen.
+/// Per-URI closed-document fencing state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClosedEntry {
+    floor: i64,
+    closed: bool,
+}
+
+/// Bounded per-URI version floor tracker preserving monotonic document versions across close/reopen
+/// and fencing both versioned and unversioned late diagnostics while a URI remains closed.
 #[derive(Debug, Default)]
 struct ClosedVersionTracker {
-    per_uri: BTreeMap<String, i64>,
+    per_uri: BTreeMap<String, ClosedEntry>,
     evicted_max_version: i64,
 }
 
@@ -53,41 +61,58 @@ impl ClosedVersionTracker {
     fn record_closed(&mut self, uri: &str, version: i64) {
         let floored = version.max(self.evicted_max_version);
         if let Some(existing) = self.per_uri.get_mut(uri) {
-            *existing = (*existing).max(floored);
+            existing.floor = existing.floor.max(floored);
+            existing.closed = true;
             return;
         }
+        let entry = ClosedEntry {
+            floor: floored,
+            closed: true,
+        };
         if self.per_uri.len() < MAX_TRACKED_CLOSED_VERSIONS {
-            self.per_uri.insert(uri.to_owned(), floored);
+            self.per_uri.insert(uri.to_owned(), entry);
             return;
         }
-        let min_entry = self
+        // Prefer evicting an already-reopened entry (lowest floor) before a currently closed entry.
+        let evict_candidate = self
             .per_uri
             .iter()
-            .min_by_key(|(_, ver)| **ver)
-            .map(|(key, ver)| (key.clone(), *ver));
-        if let Some((min_uri, min_version)) = min_entry {
-            if floored <= min_version {
+            .filter(|(_, item)| !item.closed)
+            .min_by_key(|(_, item)| item.floor)
+            .or_else(|| self.per_uri.iter().min_by_key(|(_, item)| item.floor))
+            .map(|(key, item)| (key.clone(), *item));
+        if let Some((min_uri, min_entry)) = evict_candidate {
+            if min_entry.closed && floored <= min_entry.floor {
                 self.evicted_max_version = self.evicted_max_version.max(floored);
             } else {
                 self.per_uri.remove(&min_uri);
-                self.evicted_max_version = self.evicted_max_version.max(min_version);
-                self.per_uri.insert(uri.to_owned(), floored);
+                self.evicted_max_version = self.evicted_max_version.max(min_entry.floor);
+                self.per_uri.insert(uri.to_owned(), entry);
             }
         } else {
             self.evicted_max_version = self.evicted_max_version.max(floored);
         }
     }
 
+    fn mark_reopened(&mut self, uri: &str) {
+        if let Some(existing) = self.per_uri.get_mut(uri) {
+            existing.closed = false;
+        }
+    }
+
     fn reopen_version_floor(&self, uri: &str) -> i64 {
         self.per_uri
             .get(uri)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |entry| entry.floor)
             .max(self.evicted_max_version)
     }
 
     fn explicit_closed_version(&self, uri: &str) -> Option<i64> {
-        self.per_uri.get(uri).copied()
+        self.per_uri.get(uri).map(|entry| entry.floor)
+    }
+
+    fn is_currently_closed(&self, uri: &str) -> bool {
+        self.per_uri.get(uri).is_some_and(|entry| entry.closed)
     }
 }
 
@@ -311,11 +336,13 @@ impl Connection {
         state.closed_versions.record_closed(uri, 0);
     }
 
-    /// Remove stale pre-open diagnostics for `uri` whose sequence is at or before `max_seq`.
-    pub(super) fn clear_diagnostics_up_to(&self, uri: &str, max_seq: u64) {
-        self.lock_diagnostics()
-            .ledger
-            .clear_if_at_or_before(uri, max_seq);
+    /// Clear stale pre-open diagnostics for `uri` whose sequence is at or before `max_seq`, and
+    /// un-fence unversioned `publishDiagnostics` now that `uri` has been explicitly reopened
+    /// (preserving the monotonic closed version floor for older versioned notifications).
+    pub(super) fn record_document_opened(&self, uri: &str, max_seq: u64) {
+        let mut state = self.lock_diagnostics();
+        state.ledger.clear_if_at_or_before(uri, max_seq);
+        state.closed_versions.mark_reopened(uri);
     }
 
     /// # Errors
@@ -532,7 +559,8 @@ impl Connection {
         }
     }
 
-    /// Files outside the workspace and stale pre-close versioned notifications are ignored.
+    /// Files outside the workspace, stale pre-close versioned notifications, and late unversioned
+    /// notifications for currently closed/renamed URIs are ignored.
     fn record_diagnostics(&self, params: Value) {
         let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) else {
             return;
@@ -542,15 +570,16 @@ impl Connection {
         };
         {
             let mut state = self.lock_diagnostics();
-            if let (Some(version), Some(closed_floor)) = (
+            match (
                 params.version,
                 state
                     .closed_versions
                     .explicit_closed_version(&contained.uri),
+                state.closed_versions.is_currently_closed(&contained.uri),
             ) {
-                if version <= closed_floor {
-                    return;
-                }
+                (Some(version), Some(closed_floor), _) if version <= closed_floor => return,
+                (None, _, true) => return,
+                _ => {}
             }
             state.ledger.record(
                 contained.uri,

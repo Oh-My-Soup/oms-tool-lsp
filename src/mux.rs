@@ -40,7 +40,7 @@ use tokio::{
 };
 
 use self::connection::{BoxAsyncWrite, Connection, ConnectionFault};
-pub(crate) use self::raw_request::validate_raw_request_params;
+pub(crate) use self::raw_request::{validate_raw_request_params, validate_reload_settings};
 pub use self::{
     documents::OpenDocumentState,
     queries::DocumentSymbolsResult,
@@ -604,9 +604,16 @@ impl LspMuxClient {
 
     /// Reload server workspace configuration and reconcile all open documents against disk.
     ///
+    /// Validates `settings` against payload size, nesting depth, workspace path/URI containment,
+    /// and configuration confinement before forwarding any configuration notification.
+    ///
     /// For `rust-analyzer`, attempts `rust-analyzer/reloadWorkspace` first and falls back to
     /// `workspace/didChangeConfiguration` when the server replies `-32601` (Method Not Found).
     pub async fn reload(&self, settings: Option<Value>) -> Result<LspReloadResult, LspError> {
+        if let Some(ref value) = settings {
+            let payload_limit = MAX_RAW_REQUEST_PAYLOAD_BYTES.min(self.config.max_frame_bytes);
+            validate_reload_settings(&self.workspace, value, payload_limit)?;
+        }
         let init = self.initialize().await?;
         let is_rust_analyzer = init
             .server_name

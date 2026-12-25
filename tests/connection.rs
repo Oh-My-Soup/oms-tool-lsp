@@ -1647,3 +1647,146 @@ async fn in_flight_unopened_pull_diagnostics_does_not_mark_concurrent_did_open_a
     );
     assert_eq!(client.status().await.total_errors, 0);
 }
+
+#[tokio::test]
+async fn unversioned_publish_diagnostics_is_fenced_after_close_and_rename_until_reopened() {
+    let (mut server, client) = FakeServer::connect(64 * 1024);
+
+    let (init_res, ()) = tokio::join!(client.initialize(), server.start(json!({})));
+    init_res.expect("initialize");
+
+    let closed_uri = path_to_file_uri(&server.workspace.path().join("closed_unversioned.rs"));
+    let renamed_uri = path_to_file_uri(&server.workspace.path().join("renamed_unversioned.rs"));
+    let canary_uri = path_to_file_uri(&server.workspace.path().join("canary.rs"));
+
+    // 1. Open and close `closed_unversioned.rs`.
+    client
+        .did_open(
+            "closed_unversioned.rs",
+            Some("rust"),
+            "fn bad() {}".to_owned(),
+        )
+        .await
+        .expect("did_open closed_unversioned");
+    assert_eq!(
+        server.next_message().await.expect("didOpen")["method"],
+        "textDocument/didOpen"
+    );
+    client
+        .did_close("closed_unversioned.rs")
+        .await
+        .expect("did_close");
+    assert_eq!(
+        server.next_message().await.expect("didClose")["method"],
+        "textDocument/didClose"
+    );
+
+    // 2. Rename away an unopened file `renamed_unversioned.rs`.
+    client
+        .did_rename_files("renamed_unversioned.rs", "moved_unversioned.rs")
+        .await
+        .expect("did_rename_files");
+    assert_eq!(
+        server.next_message().await.expect("didRenameFiles")["method"],
+        "workspace/didRenameFiles"
+    );
+
+    // 3. Server sends late UNVERSIONED `publishDiagnostics` (no `version` field!) for both
+    //    the closed and renamed URIs, followed by a canary notification to synchronize reader.
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": closed_uri,
+                "diagnostics": [sample_error_diagnostic_json("stale unversioned closed error")]
+            }
+        }))
+        .await;
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": renamed_uri,
+                "diagnostics": [sample_error_diagnostic_json("stale unversioned renamed error")]
+            }
+        }))
+        .await;
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": canary_uri,
+                "diagnostics": []
+            }
+        }))
+        .await;
+
+    client
+        .wait_for_diagnostics("canary.rs", None, DEADLINE)
+        .await
+        .expect("wait canary")
+        .expect("canary snap");
+
+    // Neither `diagnostics(None)` nor `status()` may resurrect closed/renamed stale errors!
+    let all = client.diagnostics(None).await.expect("all diagnostics");
+    assert_eq!(all.len(), 1, "only canary should be tracked: {all:?}");
+    assert_eq!(all[0].relative_path, "canary.rs");
+    let status = client.status().await;
+    assert_eq!(status.tracked_diagnostic_files, 1);
+    assert_eq!(status.total_errors, 0);
+
+    // 4. Reopening `closed_unversioned.rs` at v2 lifts the unversioned fence so fresh
+    //    unversioned diagnostics are accepted again, while stale versioned `<= 1` remain fenced.
+    let reopened = client
+        .did_open(
+            "closed_unversioned.rs",
+            Some("rust"),
+            "fn reopened() {}".to_owned(),
+        )
+        .await
+        .expect("reopen");
+    assert_eq!(reopened.version, 2);
+    assert_eq!(
+        server.next_message().await.expect("reopen didOpen")["method"],
+        "textDocument/didOpen"
+    );
+
+    // Version 1 (<= closed floor 1) is STILL fenced.
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": closed_uri,
+                "version": 1,
+                "diagnostics": [sample_error_diagnostic_json("stale v1 after reopen")]
+            }
+        }))
+        .await;
+    // Fresh unversioned report after reopen IS accepted.
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": closed_uri,
+                "diagnostics": [sample_error_diagnostic_json("fresh unversioned after reopen")]
+            }
+        }))
+        .await;
+
+    let snap = client
+        .wait_for_diagnostics("closed_unversioned.rs", Some(2), DEADLINE)
+        .await
+        .expect("wait reopened")
+        .expect("reopened snap");
+    assert_eq!(snap.version, None);
+    assert_eq!(snap.error_count, 1);
+    assert_eq!(
+        snap.diagnostics[0].message,
+        "fresh unversioned after reopen"
+    );
+}

@@ -104,7 +104,7 @@ impl LspMuxClient {
         document.reports_before = queued.reports_before();
         if opened_fresh {
             self.connection
-                .clear_diagnostics_up_to(&document.uri, document.reports_before);
+                .record_document_opened(&document.uri, document.reports_before);
         }
         docs.insert(document.uri.clone(), document.clone());
         drop(docs);
@@ -161,7 +161,7 @@ impl LspMuxClient {
         document.reports_before = queued.reports_before();
         if !was_open {
             self.connection
-                .clear_diagnostics_up_to(&document.uri, document.reports_before);
+                .record_document_opened(&document.uri, document.reports_before);
         }
         docs.insert(document.uri.clone(), document.clone());
         drop(docs);
@@ -242,7 +242,7 @@ impl LspMuxClient {
                 let queued = self.queue_open(&document).await?;
                 document.reports_before = queued.reports_before();
                 self.connection
-                    .clear_diagnostics_up_to(&document.uri, document.reports_before);
+                    .record_document_opened(&document.uri, document.reports_before);
                 let version = document.version;
                 docs.insert(document.uri.clone(), document);
                 drop(docs);

@@ -149,6 +149,222 @@ pub(crate) fn validate_raw_request_params(
     inspect_value_uris(workspace, params, false, 0)
 }
 
+/// Validate `reload` configuration settings before forwarding `workspace/didChangeConfiguration`.
+///
+/// Enforces:
+/// - Top-level value must be a JSON object (or `null`).
+/// - Serialized payload size (`<= max_bytes`) and recursion depth (`<= MAX_JSON_INSPECTION_DEPTH`).
+/// - Workspace URI and path containment on every `file:` URI, path-named setting, and
+///   filesystem-path-shaped string anywhere in the settings object.
+/// - Denial of command/executable/environment override keys that could hijack server execution.
+pub(crate) fn validate_reload_settings(
+    workspace: &WorkspaceRoot,
+    settings: &Value,
+    max_bytes: usize,
+) -> Result<(), LspError> {
+    if settings.is_null() {
+        return Ok(());
+    }
+    if !settings.is_object() {
+        return Err(LspError::InvalidArgument(
+            "LSP `reload` `params` must be a JSON object".to_owned(),
+        ));
+    }
+    validate_raw_request_params(workspace, settings, max_bytes)?;
+    inspect_reload_settings_value(workspace, settings, false, 0)
+}
+
+fn is_forbidden_reload_key_segment(segment: &str) -> bool {
+    matches!(
+        segment,
+        "overridecommand"
+            | "executable"
+            | "executablepath"
+            | "serverpath"
+            | "procmacroserver"
+            | "shell"
+            | "rustcwrapper"
+            | "linker"
+            | "env"
+            | "extraenv"
+            | "runenv"
+            | "cargoextraenv"
+            | "envfile"
+            | "pythonpath"
+            | "interpreter"
+            | "interpreterpath"
+            | "binpath"
+            | "binarypath"
+            | "commandpath"
+            | "args"
+            | "extraargs"
+            | "serverargs"
+            | "proxy"
+            | "httpproxy"
+            | "httpsproxy"
+    )
+}
+
+fn is_command_reload_key_segment(segment: &str) -> bool {
+    matches!(segment, "command" | "cmd" | "commands")
+}
+
+fn is_simple_command_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn key_looks_like_path_field(key: &str) -> bool {
+    if is_uri_key(key) {
+        return true;
+    }
+    let normalized: String = key
+        .chars()
+        .filter(|ch| *ch != '-' && *ch != '_')
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    normalized.split('.').any(|seg| {
+        seg.ends_with("uri")
+            || seg.ends_with("uris")
+            || seg.ends_with("path")
+            || seg.ends_with("paths")
+            || seg.ends_with("dir")
+            || seg.ends_with("dirs")
+            || seg.ends_with("directory")
+            || seg.ends_with("directories")
+            || seg.ends_with("folder")
+            || seg.ends_with("folders")
+            || seg.ends_with("file")
+            || seg.ends_with("files")
+            || matches!(
+                seg,
+                "cwd"
+                    | "root"
+                    | "workspace"
+                    | "sysroot"
+                    | "manifest"
+                    | "linkedprojects"
+                    | "project"
+                    | "projects"
+            )
+    })
+}
+
+fn looks_like_filesystem_path(text: &str) -> bool {
+    if text.starts_with('/')
+        || text.starts_with('\\')
+        || text.starts_with('~')
+        || text == ".."
+        || text.starts_with("../")
+        || text.starts_with("..\\")
+        || text.contains("/../")
+        || text.contains("\\..\\")
+        || text.contains("/..\\")
+        || text.contains("\\../")
+        || text.ends_with("/..")
+        || text.ends_with("\\..")
+        || text.contains("://")
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'))
+}
+
+fn inspect_reload_settings_value(
+    workspace: &WorkspaceRoot,
+    value: &Value,
+    inside_path_field: bool,
+    depth: usize,
+) -> Result<(), LspError> {
+    if depth > MAX_JSON_INSPECTION_DEPTH {
+        return Err(LspError::InvalidArgument(format!(
+            "LSP `reload` `params` exceed maximum nesting depth ({MAX_JSON_INSPECTION_DEPTH})"
+        )));
+    }
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            let stripped = text.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
+            if inside_path_field
+                || has_file_scheme(trimmed)
+                || has_file_scheme(stripped)
+                || looks_like_filesystem_path(trimmed)
+                || looks_like_filesystem_path(stripped)
+            {
+                workspace.resolve_contained(text)?;
+                if stripped != trimmed {
+                    workspace.resolve_contained(stripped)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            let next_depth = depth.saturating_add(1);
+            for item in items {
+                inspect_reload_settings_value(workspace, item, inside_path_field, next_depth)?;
+            }
+        }
+        Value::Object(map) => {
+            let next_depth = depth.saturating_add(1);
+            for (key, entry) in map {
+                let key_trimmed = key.trim();
+                let key_stripped =
+                    key.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
+                if has_file_scheme(key_trimmed)
+                    || has_file_scheme(key_stripped)
+                    || looks_like_filesystem_path(key_trimmed)
+                    || looks_like_filesystem_path(key_stripped)
+                {
+                    workspace.resolve_contained(key)?;
+                    if key_stripped != key_trimmed {
+                        workspace.resolve_contained(key_stripped)?;
+                    }
+                }
+                for raw_seg in key.split('.') {
+                    let norm: String = raw_seg
+                        .chars()
+                        .filter(|ch| *ch != '-' && *ch != '_')
+                        .map(|ch| ch.to_ascii_lowercase())
+                        .collect();
+                    if is_forbidden_reload_key_segment(&norm) {
+                        return Err(LspError::CapabilityDenied {
+                            op: "lsp_reload".to_owned(),
+                            reason: format!(
+                                "reload setting `{key}` is forbidden by LSP configuration confinement"
+                            ),
+                        });
+                    }
+                    if is_command_reload_key_segment(&norm) {
+                        let allowed_command_value = match entry {
+                            Value::Null | Value::Bool(_) => true,
+                            Value::String(cmd) => is_simple_command_identifier(cmd),
+                            _ => false,
+                        };
+                        if !allowed_command_value {
+                            return Err(LspError::CapabilityDenied {
+                                op: "lsp_reload".to_owned(),
+                                reason: format!(
+                                    "reload command setting `{key}` must be a simple subcommand identifier"
+                                ),
+                            });
+                        }
+                    }
+                }
+                let child_is_path = inside_path_field || key_looks_like_path_field(key);
+                inspect_reload_settings_value(workspace, entry, child_is_path, next_depth)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
+}
+
 fn is_valid_method_syntax(method: &str) -> bool {
     if method.starts_with('/') || method.ends_with('/') || method.contains("//") {
         return false;

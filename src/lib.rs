@@ -47,8 +47,8 @@ pub use catalog::{
 };
 pub use edits::{
     AppliedFileOperation, AppliedWorkspaceEditReport, MAX_EDIT_FILE_BYTES, MAX_PROPOSAL_OPERATIONS,
-    PatchedFileKind, PatchedFilePreview, WorkspaceEditPreview, apply_text_edits_to_string,
-    apply_workspace_edit_proposal, preview_workspace_edit_proposal,
+    MAX_PROPOSAL_TOTAL_BYTES, PatchedFileKind, PatchedFilePreview, WorkspaceEditPreview,
+    apply_text_edits_to_string, apply_workspace_edit_proposal, preview_workspace_edit_proposal,
 };
 pub use error::LspError;
 pub use framing::{

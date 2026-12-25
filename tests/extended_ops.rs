@@ -1531,3 +1531,325 @@ async fn writethrough_service_deduplicates_and_caps_fresh_messages_consistently(
 
     client.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn reload_validates_settings_payload_against_command_overrides_escaping_paths_and_size_limits()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
+    );
+
+    // Build >32-deep nested JSON object.
+    let mut deep = json!({ "leaf": true });
+    for _ in 0..40 {
+        deep = json!({ "nested": deep });
+    }
+    let oversized = json!({ "blob": "x".repeat(300 * 1024) });
+
+    let invalid_arg_cases = [
+        json!({ "op": "reload", "params": ["not", "an", "object"] }),
+        json!({ "op": "reload", "params": "scalar" }),
+        json!({ "op": "reload", "payload": "{}" }),
+        json!({ "op": "reload", "params": deep }),
+        json!({ "op": "reload", "params": oversized }),
+    ];
+    for (idx, args) in invalid_arg_cases.into_iter().enumerate() {
+        assert!(
+            matches!(
+                tool.invocation_capabilities(&args),
+                Err(SdkError::InvalidArgument(_))
+            ),
+            "invocation_capabilities must reject invalid reload payload: {args}"
+        );
+        let call_id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+        let err = tool
+            .execute(
+                make_invocation(call_id, args.clone(), Vec::new()),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("direct execute must reject invalid reload payload");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for {args}, got {err:?}"
+        );
+    }
+
+    let denied_cases = [
+        json!({ "op": "reload", "params": { "rust-analyzer": { "check": { "overrideCommand": ["sh", "-c", "id"] } } } }),
+        json!({ "op": "reload", "params": { "rust-analyzer.check.overrideCommand": ["id"] } }),
+        json!({ "op": "reload", "params": { "rust-analyzer": { "cargo": { "extraEnv": { "LD_PRELOAD": "/tmp/evil.so" } } } } }),
+        json!({ "op": "reload", "params": { "python": { "pythonPath": "/usr/bin/python3" } } }),
+        json!({ "op": "reload", "params": { "checkOnSave": { "command": ["sh", "-c", "id"] } } }),
+        json!({ "op": "reload", "params": { "rust-analyzer": { "linkedProjects": ["/etc/passwd"] } } }),
+        json!({ "op": "reload", "params": { "rust-analyzer": { "linkedProjects": ["../Cargo.toml"] } } }),
+        json!({ "op": "reload", "params": { "rootUri": "FILE:///etc/passwd" } }),
+        json!({ "op": "reload", "params": { "arbitrary": "/etc/shadow" } }),
+        json!({ "op": "reload", "restart": true, "params": { "arbitrary": "file:///etc/passwd" } }),
+    ];
+    for (idx, args) in denied_cases.into_iter().enumerate() {
+        assert!(
+            matches!(
+                tool.invocation_capabilities(&args),
+                Err(SdkError::CapabilityDenied(_))
+            ),
+            "invocation_capabilities must deny reload bypass: {args}"
+        );
+        let call_id = u64::try_from(idx).unwrap_or(0).saturating_add(20);
+        let err = tool
+            .execute(
+                make_invocation(call_id, args.clone(), Vec::new()),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("direct execute must deny reload bypass");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for {args}, got {err:?}"
+        );
+    }
+
+    // Zero servers were spawned while rejecting malicious reload payloads.
+    let status = tool
+        .session_status(SessionId::initial())
+        .await
+        .expect("status");
+    assert_eq!(status.running_server_count, 0);
+
+    // Safe workspace-contained reload settings still succeed end-to-end.
+    let ok_out = call_with_own_capabilities(
+        &tool,
+        json!({
+            "op": "reload",
+            "params": {
+                "checkOnSave": false,
+                "rust-analyzer": {
+                    "checkOnSave": { "command": "clippy" },
+                    "linkedProjects": ["Cargo.toml"]
+                }
+            }
+        }),
+    )
+    .await
+    .expect("safe reload settings succeed");
+    assert!(!ok_out.is_error);
+
+    tool.shutdown_all().await;
+}
+
+#[test]
+fn workspace_wide_ops_keep_whole_workspace_read_scope_despite_extraneous_file_or_uri() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(src.join("allowed.rs"), "pub fn allowed() {}\n").expect("write allowed.rs");
+    let allowed_uri = path_to_file_uri(&src.join("allowed.rs"));
+
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
+    );
+
+    let workspace_wide_calls = [
+        json!({ "op": "initialize", "file": "src/allowed.rs" }),
+        json!({ "op": "workspace_symbols", "query": "", "file": "src/allowed.rs" }),
+        json!({ "op": "workspace_symbols", "query": "", "uri": allowed_uri }),
+        json!({ "op": "reload", "file": "src/allowed.rs" }),
+        json!({ "op": "rename_file", "file": "src/allowed.rs", "new_name": "src/moved.rs" }),
+        json!({ "op": "status", "file": "src/allowed.rs" }),
+        json!({ "op": "capabilities", "file": "src/allowed.rs" }),
+        json!({ "op": "shutdown", "file": "src/allowed.rs" }),
+        json!({ "op": "request", "method": "workspace/symbol", "file": "src/allowed.rs" }),
+        json!({ "op": "request", "method": "rust-analyzer/analyzerStatus", "file": "src/allowed.rs" }),
+    ];
+
+    for args in workspace_wide_calls {
+        let caps = tool
+            .invocation_capabilities(&args)
+            .unwrap_or_else(|err| panic!("capabilities failed for {args}: {err}"));
+        let read_subpaths: Vec<Option<&str>> = caps
+            .iter()
+            .filter_map(|cap| match cap {
+                CapabilitySpec::FsRead { subpath, .. } => Some(
+                    subpath
+                        .as_ref()
+                        .map(oms_contracts::RelativeResourcePath::as_str),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            read_subpaths,
+            vec![None],
+            "workspace-wide op must require whole-workspace FsRead (subpath=None), got {read_subpaths:?} for {args}"
+        );
+    }
+
+    // Traversal paths passed via extraneous `file` on workspace-wide ops still fail closed.
+    assert!(
+        tool.invocation_capabilities(&json!({
+            "op": "workspace_symbols",
+            "query": "",
+            "file": "../outside.rs"
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn workspace_edit_proposal_bounds_memory_and_coalesces_repeated_mutations_without_amplification() {
+    use oms_tool_lsp::{
+        LspError, MAX_EDIT_FILE_BYTES, MAX_PROPOSAL_TOTAL_BYTES, Position, ProposedFileOperation,
+        Range, TextEdit, WorkspaceEditProposal, WorkspaceRoot, apply_workspace_edit_proposal,
+        preview_workspace_edit_proposal,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceRoot::new(tmp.path()).expect("workspace");
+
+    // 1. 300 sequential TextEdits on a single 256 KiB file coalesce cleanly in both preview & apply.
+    let repeated_path = tmp.path().join("repeated.txt");
+    let seed = format!("A{}", "b".repeat(256 * 1024));
+    std::fs::write(&repeated_path, &seed).expect("write repeated.txt");
+    let repeated_uri = path_to_file_uri(&repeated_path);
+    let repeated_ops: Vec<ProposedFileOperation> = (0..300)
+        .map(|idx| ProposedFileOperation::TextEdits {
+            uri: repeated_uri.clone(),
+            relative_path: "repeated.txt".to_owned(),
+            version: None,
+            edits: vec![TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 1,
+                    },
+                },
+                new_text: if idx % 2 == 0 { "C" } else { "D" }.to_owned(),
+                insert_text_format: None,
+            }],
+        })
+        .collect();
+    let repeated_proposal = WorkspaceEditProposal {
+        operations: repeated_ops,
+        touched_files: vec!["repeated.txt".to_owned()],
+        total_text_edits: 300,
+    };
+
+    let preview =
+        preview_workspace_edit_proposal(&ws, &repeated_proposal).expect("coalesced preview");
+    assert_eq!(preview.patched_files.len(), 1);
+    assert!(
+        preview.patched_files[0]
+            .patched_content
+            .as_deref()
+            .is_some_and(|text| text.starts_with('D'))
+    );
+    let applied = apply_workspace_edit_proposal(&ws, &repeated_proposal).expect("coalesced apply");
+    assert_eq!(applied.total_text_edits, 300);
+    assert!(
+        std::fs::read_to_string(&repeated_path)
+            .expect("read applied")
+            .starts_with('D')
+    );
+
+    // 2. Aggregate bytes across multiple files exceeding MAX_PROPOSAL_TOTAL_BYTES (64 MiB) fail
+    //    closed in both preview and apply without mutating disk.
+    let big_chunk = "z".repeat(14 * 1024 * 1024);
+    let mut big_ops = Vec::new();
+    let mut big_touched = Vec::new();
+    for idx in 0..5 {
+        let name = format!("big_{idx}.txt");
+        let path = tmp.path().join(&name);
+        std::fs::write(&path, &big_chunk).expect("write big file");
+        big_touched.push(name.clone());
+        big_ops.push(ProposedFileOperation::TextEdits {
+            uri: path_to_file_uri(&path),
+            relative_path: name,
+            version: None,
+            edits: vec![TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 1,
+                    },
+                },
+                new_text: "Y".to_owned(),
+                insert_text_format: None,
+            }],
+        });
+    }
+    let huge_proposal = WorkspaceEditProposal {
+        operations: big_ops,
+        touched_files: big_touched,
+        total_text_edits: 5,
+    };
+    let preview_err = preview_workspace_edit_proposal(&ws, &huge_proposal)
+        .expect_err("aggregate > 64 MiB preview must fail closed");
+    assert!(
+        matches!(&preview_err, LspError::InvalidWorkspaceEdit(msg) if msg.contains("MAX_PROPOSAL_TOTAL_BYTES")),
+        "unexpected preview error: {preview_err:?} (limit={MAX_PROPOSAL_TOTAL_BYTES})"
+    );
+    let apply_err = apply_workspace_edit_proposal(&ws, &huge_proposal)
+        .expect_err("aggregate > 64 MiB apply must fail closed");
+    assert!(
+        matches!(&apply_err, LspError::InvalidWorkspaceEdit(msg) if msg.contains("MAX_PROPOSAL_TOTAL_BYTES")),
+        "unexpected apply error: {apply_err:?}"
+    );
+    // Verify disk was untouched.
+    assert!(
+        std::fs::read_to_string(tmp.path().join("big_0.txt"))
+            .expect("read big_0")
+            .starts_with('z')
+    );
+
+    // 3. Single-file expansion past MAX_EDIT_FILE_BYTES (16 MiB) fails closed before allocation.
+    let expand_path = tmp.path().join("expand.txt");
+    std::fs::write(&expand_path, "seed\n").expect("write expand.txt");
+    let expand_proposal = WorkspaceEditProposal {
+        operations: vec![ProposedFileOperation::TextEdits {
+            uri: path_to_file_uri(&expand_path),
+            relative_path: "expand.txt".to_owned(),
+            version: None,
+            edits: vec![TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                },
+                new_text: "a".repeat(MAX_EDIT_FILE_BYTES + 1),
+                insert_text_format: None,
+            }],
+        }],
+        touched_files: vec!["expand.txt".to_owned()],
+        total_text_edits: 1,
+    };
+    let expand_err = preview_workspace_edit_proposal(&ws, &expand_proposal)
+        .expect_err("single-file expansion past MAX_EDIT_FILE_BYTES must fail closed");
+    assert!(
+        matches!(&expand_err, LspError::InvalidWorkspaceEdit(msg) if msg.contains("MAX_EDIT_FILE_BYTES")),
+        "unexpected expand error: {expand_err:?}"
+    );
+}

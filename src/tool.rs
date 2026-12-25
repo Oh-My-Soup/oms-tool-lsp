@@ -46,7 +46,7 @@ use crate::{
     error::LspError,
     mux::{
         LspClientConfig, LspMuxClient, MAX_RAW_REQUEST_PAYLOAD_BYTES, validate_raw_lsp_method,
-        validate_raw_request_params,
+        validate_raw_request_params, validate_reload_settings,
     },
     types::{LspReloadResult, ReconcileSummary},
     uri::{WorkspaceRoot, check_no_reserved_metadata_segment, infer_language_id},
@@ -508,22 +508,49 @@ impl LspTool {
     }
 
     /// The file that a call names, relative to the workspace.
+    ///
+    /// Workspace-wide operations always return `Ok(None)` (whole-workspace read scope) so passing
+    /// an extraneous `file` or `uri` can never narrow declared `FsRead` capabilities to a single
+    /// file while executing across the entire workspace.
     fn target_subpath(
         &self,
         input: &LspToolInput,
     ) -> Result<Option<RelativeResourcePath>, LspError> {
-        if input.op == LspOp::Request && (input.params.is_some() || input.payload.is_some()) {
+        let validated = match input.target() {
+            Some(target) => {
+                let root = self.root.as_ref().ok_or_else(|| {
+                    LspError::InvalidArgument("the workspace directory is not valid".to_owned())
+                })?;
+                Some(
+                    RelativeResourcePath::parse(root.relative_without_io(target)?)
+                        .map_err(|error| LspError::InvalidArgument(error.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        if is_workspace_wide_op(input) {
             return Ok(None);
         }
-        let Some(target) = input.target() else {
-            return Ok(None);
-        };
-        let root = self.root.as_ref().ok_or_else(|| {
-            LspError::InvalidArgument("the workspace directory is not valid".to_owned())
-        })?;
-        RelativeResourcePath::parse(root.relative_without_io(target)?)
-            .map(Some)
-            .map_err(|error| LspError::InvalidArgument(error.to_string()))
+        Ok(validated)
+    }
+
+    /// Validate `reload` configuration settings fail-closed BEFORE granting capabilities,
+    /// spawning/restarting a server, or sending `workspace/didChangeConfiguration`.
+    fn validate_reload_input(&self, input: &LspToolInput) -> Result<(), LspError> {
+        if input.payload.is_some() {
+            return Err(LspError::InvalidArgument(
+                "LSP `reload` does not accept `payload`; pass a JSON object via `params`"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref settings) = input.params {
+            let root = self.root.as_ref().ok_or_else(|| {
+                LspError::InvalidArgument("the workspace directory is not valid".to_owned())
+            })?;
+            let payload_limit = MAX_RAW_REQUEST_PAYLOAD_BYTES.min(self.config.max_frame_bytes);
+            validate_reload_settings(root, settings, payload_limit)?;
+        }
+        Ok(())
     }
 
     /// Validate raw `request` method allowlist, argument combinations, payload size, and
@@ -568,6 +595,36 @@ impl LspTool {
         }
 
         Ok(())
+    }
+}
+
+fn is_workspace_wide_op(input: &LspToolInput) -> bool {
+    match input.op {
+        LspOp::Initialize
+        | LspOp::WorkspaceSymbols
+        | LspOp::RenameFile
+        | LspOp::Status
+        | LspOp::Reload
+        | LspOp::Capabilities
+        | LspOp::Shutdown => true,
+        LspOp::Request => {
+            input.params.is_some()
+                || input.payload.is_some()
+                || input
+                    .raw_method()
+                    .is_ok_and(|method| !method.starts_with("textDocument/"))
+        }
+        LspOp::DidOpen
+        | LspOp::DidChange
+        | LspOp::Diagnostics
+        | LspOp::Hover
+        | LspOp::Definition
+        | LspOp::TypeDefinition
+        | LspOp::Implementation
+        | LspOp::References
+        | LspOp::DocumentSymbols
+        | LspOp::CodeAction
+        | LspOp::Rename => false,
     }
 }
 
@@ -730,6 +787,8 @@ impl Tool for LspTool {
         let input = LspToolInput::parse(arguments)?;
         if input.op == LspOp::Request {
             self.validate_raw_request_input(&input)?;
+        } else if input.op == LspOp::Reload {
+            self.validate_reload_input(&input)?;
         }
         let read = workspace_read_capability(self.target_subpath(&input)?);
         if matches!(input.op, LspOp::Shutdown | LspOp::Status) {
@@ -826,6 +885,8 @@ impl LspTool {
     ) -> Result<ToolOutput, SdkError> {
         if input.op == LspOp::Request {
             self.validate_raw_request_input(&input)?;
+        } else if input.op == LspOp::Reload {
+            self.validate_reload_input(&input)?;
         }
         let server_index = self.select_server(&input)?;
 

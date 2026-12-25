@@ -26,6 +26,10 @@ pub const MAX_PROPOSAL_OPERATIONS: usize = 1024;
 /// Hard upper bound on a single file read/written during proposal application (16 MiB).
 pub const MAX_EDIT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Hard upper bound on aggregate staged/original/mutation bytes held in memory for a single
+/// [`WorkspaceEditProposal`] preview or commit (64 MiB).
+pub const MAX_PROPOSAL_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
 /// Classification of how a file was changed in a [`WorkspaceEditPreview`] or
 /// [`AppliedWorkspaceEditReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,13 +98,29 @@ pub struct AppliedWorkspaceEditReport {
 ///
 /// Validates non-overlap, non-inverted ranges, and rejects snippet edits before mutating text.
 pub fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> Result<String, LspError> {
+    apply_text_edits_to_string_bounded(content, edits, None)
+}
+
+fn apply_text_edits_to_string_bounded(
+    content: &str,
+    edits: &[TextEdit],
+    max_output_bytes: Option<usize>,
+) -> Result<String, LspError> {
     let sorted = sort_and_validate_text_edits(edits.to_vec())?;
     if sorted.is_empty() {
+        if let Some(limit) = max_output_bytes {
+            if content.len() > limit {
+                return Err(LspError::InvalidWorkspaceEdit(format!(
+                    "patched file exceeds MAX_EDIT_FILE_BYTES ({limit})"
+                )));
+            }
+        }
         return Ok(content.to_owned());
     }
 
     let spans = compute_line_spans(content);
     let mut byte_edits: Vec<(usize, usize, &str)> = Vec::with_capacity(sorted.len());
+    let mut projected_len = content.len();
     for edit in &sorted {
         let start_byte = position_to_byte_offset(content, &spans, edit.range.start);
         let end_byte = position_to_byte_offset(content, &spans, edit.range.end);
@@ -109,7 +129,24 @@ pub fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> Result<S
                 "invalid UTF-16 byte range {start_byte}..{end_byte} for edit"
             )));
         }
+        let removed = end_byte.saturating_sub(start_byte);
+        projected_len = projected_len
+            .saturating_sub(removed)
+            .checked_add(edit.new_text.len())
+            .ok_or_else(|| {
+                LspError::InvalidWorkspaceEdit(
+                    "patched file size overflowed usize during text edit planning".to_owned(),
+                )
+            })?;
         byte_edits.push((start_byte, end_byte, edit.new_text.as_str()));
+    }
+
+    if let Some(limit) = max_output_bytes {
+        if projected_len > limit {
+            return Err(LspError::InvalidWorkspaceEdit(format!(
+                "patched file ({projected_len} bytes) exceeds MAX_EDIT_FILE_BYTES ({limit})"
+            )));
+        }
     }
 
     let mut result = content.to_owned();
@@ -133,7 +170,7 @@ pub fn preview_workspace_edit_proposal(
     proposal: &WorkspaceEditProposal,
 ) -> Result<WorkspaceEditPreview, LspError> {
     let root = open_confined_workspace(workspace)?;
-    let plan = plan_proposal(workspace, &root, proposal)?;
+    let plan = plan_proposal(workspace, &root, proposal, false)?;
     Ok(WorkspaceEditPreview {
         patched_files: plan.patched_files,
         summaries: plan.summaries,
@@ -151,7 +188,7 @@ pub fn apply_workspace_edit_proposal(
     proposal: &WorkspaceEditProposal,
 ) -> Result<AppliedWorkspaceEditReport, LspError> {
     let root = open_confined_workspace(workspace)?;
-    let plan = plan_proposal(workspace, &root, proposal)?;
+    let plan = plan_proposal(workspace, &root, proposal, true)?;
     commit_plan(&root, &plan)?;
     Ok(AppliedWorkspaceEditReport {
         applied_operations: plan.applied_operations,
@@ -209,11 +246,86 @@ fn map_fs_error(error: FsSafeError, target: &str) -> LspError {
     }
 }
 
+fn check_proposal_budget(
+    current: usize,
+    remove_bytes: usize,
+    add_bytes: usize,
+    label: &str,
+) -> Result<usize, LspError> {
+    let next = current
+        .saturating_sub(remove_bytes)
+        .checked_add(add_bytes)
+        .ok_or_else(|| {
+            LspError::InvalidWorkspaceEdit(format!(
+                "proposal {label} bytes overflowed MAX_PROPOSAL_TOTAL_BYTES ({MAX_PROPOSAL_TOTAL_BYTES})"
+            ))
+        })?;
+    if next > MAX_PROPOSAL_TOTAL_BYTES {
+        return Err(LspError::InvalidWorkspaceEdit(format!(
+            "proposal {label} size ({next} bytes) exceeds MAX_PROPOSAL_TOTAL_BYTES ({MAX_PROPOSAL_TOTAL_BYTES})"
+        )));
+    }
+    Ok(next)
+}
+
+fn record_write_mutation(
+    mutations: &mut Vec<DiskMutation>,
+    mutation_bytes_total: &mut usize,
+    relative_path: String,
+    content: Vec<u8>,
+    overwrite: bool,
+) -> Result<(), LspError> {
+    // Coalesce consecutive writes to the same path when no intervening rename/delete touched it,
+    // preserving `overwrite: false` if an earlier CreateFile required non-clobbering semantics.
+    for existing in mutations.iter_mut().rev() {
+        match existing {
+            DiskMutation::Write {
+                relative_path: existing_path,
+                content: existing_content,
+                overwrite: existing_overwrite,
+            } if *existing_path == relative_path => {
+                *mutation_bytes_total = check_proposal_budget(
+                    *mutation_bytes_total,
+                    existing_content.len(),
+                    content.len(),
+                    "staged mutations",
+                )?;
+                *existing_content = content;
+                *existing_overwrite = *existing_overwrite && overwrite;
+                return Ok(());
+            }
+            DiskMutation::Rename {
+                old_relative_path,
+                new_relative_path,
+                ..
+            } if *old_relative_path == relative_path || *new_relative_path == relative_path => {
+                break;
+            }
+            DiskMutation::Delete {
+                relative_path: deleted_path,
+            } if *deleted_path == relative_path => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    *mutation_bytes_total =
+        check_proposal_budget(*mutation_bytes_total, 0, content.len(), "staged mutations")?;
+    mutations.push(DiskMutation::Write {
+        relative_path,
+        content,
+        overwrite,
+    });
+    Ok(())
+}
+
 fn load_disk_state(
     root: &ConfinedRoot,
     relative_path: &str,
     originals: &mut BTreeMap<String, Option<Vec<u8>>>,
     staged: &mut BTreeMap<String, Option<Vec<u8>>>,
+    original_bytes_total: &mut usize,
+    staged_bytes_total: &mut usize,
 ) -> Result<(), LspError> {
     if staged.contains_key(relative_path) {
         return Ok(());
@@ -246,6 +358,10 @@ fn load_disk_state(
         Err(FsSafeError::NotFound { .. }) => None,
         Err(other) => return Err(map_fs_error(other, relative_path)),
     };
+    let byte_len = state.as_ref().map_or(0, Vec::len);
+    *original_bytes_total =
+        check_proposal_budget(*original_bytes_total, 0, byte_len, "original snapshot")?;
+    *staged_bytes_total = check_proposal_budget(*staged_bytes_total, 0, byte_len, "staged files")?;
     originals.insert(relative_path.to_owned(), state.clone());
     staged.insert(relative_path.to_owned(), state);
     Ok(())
@@ -255,6 +371,7 @@ fn plan_proposal(
     workspace: &WorkspaceRoot,
     root: &ConfinedRoot,
     proposal: &WorkspaceEditProposal,
+    build_mutations: bool,
 ) -> Result<PlannedProposal, LspError> {
     if proposal.operations.len() > MAX_PROPOSAL_OPERATIONS {
         return Err(LspError::InvalidWorkspaceEdit(format!(
@@ -265,6 +382,9 @@ fn plan_proposal(
 
     let mut originals: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
     let mut staged: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let mut original_bytes_total: usize = 0;
+    let mut staged_bytes_total: usize = 0;
+    let mut mutation_bytes_total: usize = 0;
     let mut mutations: Vec<DiskMutation> = Vec::new();
     let mut applied_operations: Vec<AppliedFileOperation> = Vec::new();
     let mut summaries: Vec<String> = Vec::new();
@@ -281,7 +401,14 @@ fn plan_proposal(
                 if validated.is_empty() {
                     continue;
                 }
-                load_disk_state(root, &contained.relative_path, &mut originals, &mut staged)?;
+                load_disk_state(
+                    root,
+                    &contained.relative_path,
+                    &mut originals,
+                    &mut staged,
+                    &mut original_bytes_total,
+                    &mut staged_bytes_total,
+                )?;
                 let current_bytes = staged
                     .get(&contained.relative_path)
                     .and_then(Option::as_ref)
@@ -291,26 +418,35 @@ fn plan_proposal(
                             contained.relative_path
                         ))
                     })?;
+                let old_len = current_bytes.len();
                 let current_text = std::str::from_utf8(current_bytes).map_err(|error| {
                     LspError::InvalidWorkspaceEdit(format!(
                         "file `{}` is not valid UTF-8: {error}",
                         contained.relative_path
                     ))
                 })?;
-                let patched = apply_text_edits_to_string(current_text, &validated)?;
-                if patched.len() > MAX_EDIT_FILE_BYTES {
-                    return Err(LspError::InvalidWorkspaceEdit(format!(
-                        "patched file `{}` exceeds MAX_EDIT_FILE_BYTES ({MAX_EDIT_FILE_BYTES})",
-                        contained.relative_path
-                    )));
-                }
+                let patched = apply_text_edits_to_string_bounded(
+                    current_text,
+                    &validated,
+                    Some(MAX_EDIT_FILE_BYTES),
+                )?;
                 let patched_bytes = patched.into_bytes();
-                staged.insert(contained.relative_path.clone(), Some(patched_bytes.clone()));
-                mutations.push(DiskMutation::Write {
-                    relative_path: contained.relative_path.clone(),
-                    content: patched_bytes,
-                    overwrite: true,
-                });
+                staged_bytes_total = check_proposal_budget(
+                    staged_bytes_total,
+                    old_len,
+                    patched_bytes.len(),
+                    "staged files",
+                )?;
+                if build_mutations {
+                    record_write_mutation(
+                        &mut mutations,
+                        &mut mutation_bytes_total,
+                        contained.relative_path.clone(),
+                        patched_bytes.clone(),
+                        true,
+                    )?;
+                }
+                staged.insert(contained.relative_path.clone(), Some(patched_bytes));
                 let count = validated.len();
                 total_text_edits = total_text_edits.saturating_add(count);
                 let entry = edit_counts
@@ -335,7 +471,18 @@ fn plan_proposal(
                 ..
             } => {
                 let contained = workspace.validate_edit_target_uri(uri)?;
-                load_disk_state(root, &contained.relative_path, &mut originals, &mut staged)?;
+                load_disk_state(
+                    root,
+                    &contained.relative_path,
+                    &mut originals,
+                    &mut staged,
+                    &mut original_bytes_total,
+                    &mut staged_bytes_total,
+                )?;
+                let old_len = staged
+                    .get(&contained.relative_path)
+                    .and_then(Option::as_ref)
+                    .map_or(0, Vec::len);
                 let exists = staged
                     .get(&contained.relative_path)
                     .is_some_and(Option::is_some);
@@ -348,12 +495,17 @@ fn plan_proposal(
                         contained.relative_path
                     )));
                 }
+                staged_bytes_total = staged_bytes_total.saturating_sub(old_len);
                 staged.insert(contained.relative_path.clone(), Some(Vec::new()));
-                mutations.push(DiskMutation::Write {
-                    relative_path: contained.relative_path.clone(),
-                    content: Vec::new(),
-                    overwrite: *overwrite,
-                });
+                if build_mutations {
+                    record_write_mutation(
+                        &mut mutations,
+                        &mut mutation_bytes_total,
+                        contained.relative_path.clone(),
+                        Vec::new(),
+                        *overwrite,
+                    )?;
+                }
                 touched_paths.insert(contained.relative_path.clone());
                 summaries.push(format!("Created {}", contained.relative_path));
                 applied_operations.push(AppliedFileOperation::CreateFile {
@@ -370,18 +522,31 @@ fn plan_proposal(
             } => {
                 let old_c = workspace.validate_edit_target_uri(old_uri)?;
                 let new_c = workspace.validate_edit_target_uri(new_uri)?;
-                load_disk_state(root, &old_c.relative_path, &mut originals, &mut staged)?;
-                load_disk_state(root, &new_c.relative_path, &mut originals, &mut staged)?;
-                let source_bytes = staged
+                load_disk_state(
+                    root,
+                    &old_c.relative_path,
+                    &mut originals,
+                    &mut staged,
+                    &mut original_bytes_total,
+                    &mut staged_bytes_total,
+                )?;
+                load_disk_state(
+                    root,
+                    &new_c.relative_path,
+                    &mut originals,
+                    &mut staged,
+                    &mut original_bytes_total,
+                    &mut staged_bytes_total,
+                )?;
+                let source_exists = staged
                     .get(&old_c.relative_path)
-                    .and_then(Option::as_ref)
-                    .cloned()
-                    .ok_or_else(|| {
-                        LspError::InvalidWorkspaceEdit(format!(
-                            "RenameFile source `{}` does not exist",
-                            old_c.relative_path
-                        ))
-                    })?;
+                    .is_some_and(Option::is_some);
+                if !source_exists {
+                    return Err(LspError::InvalidWorkspaceEdit(format!(
+                        "RenameFile source `{}` does not exist",
+                        old_c.relative_path
+                    )));
+                }
                 if old_c.relative_path != new_c.relative_path {
                     let dest_exists = staged
                         .get(&new_c.relative_path)
@@ -395,13 +560,23 @@ fn plan_proposal(
                             new_c.relative_path
                         )));
                     }
-                    staged.insert(old_c.relative_path.clone(), None);
+                    let dest_old_len = staged
+                        .get(&new_c.relative_path)
+                        .and_then(Option::as_ref)
+                        .map_or(0, Vec::len);
+                    let source_bytes = staged
+                        .insert(old_c.relative_path.clone(), None)
+                        .flatten()
+                        .unwrap_or_default();
+                    staged_bytes_total = staged_bytes_total.saturating_sub(dest_old_len);
                     staged.insert(new_c.relative_path.clone(), Some(source_bytes));
-                    mutations.push(DiskMutation::Rename {
-                        old_relative_path: old_c.relative_path.clone(),
-                        new_relative_path: new_c.relative_path.clone(),
-                        overwrite: *overwrite,
-                    });
+                    if build_mutations {
+                        mutations.push(DiskMutation::Rename {
+                            old_relative_path: old_c.relative_path.clone(),
+                            new_relative_path: new_c.relative_path.clone(),
+                            overwrite: *overwrite,
+                        });
+                    }
                     rename_origins.insert(new_c.relative_path.clone(), old_c.relative_path.clone());
                 }
                 touched_paths.insert(old_c.relative_path.clone());
@@ -430,7 +605,18 @@ fn plan_proposal(
                     ));
                 }
                 let contained = workspace.validate_edit_target_uri(uri)?;
-                load_disk_state(root, &contained.relative_path, &mut originals, &mut staged)?;
+                load_disk_state(
+                    root,
+                    &contained.relative_path,
+                    &mut originals,
+                    &mut staged,
+                    &mut original_bytes_total,
+                    &mut staged_bytes_total,
+                )?;
+                let old_len = staged
+                    .get(&contained.relative_path)
+                    .and_then(Option::as_ref)
+                    .map_or(0, Vec::len);
                 let exists = staged
                     .get(&contained.relative_path)
                     .is_some_and(Option::is_some);
@@ -443,10 +629,13 @@ fn plan_proposal(
                         contained.relative_path
                     )));
                 }
+                staged_bytes_total = staged_bytes_total.saturating_sub(old_len);
                 staged.insert(contained.relative_path.clone(), None);
-                mutations.push(DiskMutation::Delete {
-                    relative_path: contained.relative_path.clone(),
-                });
+                if build_mutations {
+                    mutations.push(DiskMutation::Delete {
+                        relative_path: contained.relative_path.clone(),
+                    });
+                }
                 touched_paths.insert(contained.relative_path.clone());
                 summaries.push(format!("Deleted {}", contained.relative_path));
                 applied_operations.push(AppliedFileOperation::DeleteFile {
@@ -460,14 +649,21 @@ fn plan_proposal(
     let mut patched_files = Vec::with_capacity(touched_paths.len());
     for rel_path in touched_paths {
         let contained = workspace.resolve_contained(&rel_path)?;
-        let original_content = originals
-            .get(&rel_path)
-            .and_then(Option::as_ref)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-        let patched_content = staged
-            .get(&rel_path)
-            .and_then(Option::as_ref)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        let original_content = if build_mutations {
+            originals
+                .get(&rel_path)
+                .and_then(Option::as_ref)
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            originals.remove(&rel_path).flatten().map(|bytes| {
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+            })
+        };
+        let patched_content = staged.remove(&rel_path).flatten().map(|bytes| {
+            String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        });
         let kind = if let Some(old_rel) = rename_origins.get(&rel_path) {
             PatchedFileKind::Renamed {
                 old_relative_path: old_rel.clone(),
@@ -616,173 +812,4 @@ fn position_to_byte_offset(content: &str, spans: &[(usize, usize)], pos: Positio
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{types::Range, uri::path_to_file_uri};
-
-    #[test]
-    fn commit_plan_failure_on_concurrent_create_rolls_back_prior_mutations_without_deleting_preexisting_file()
-     {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let src = tmp.path().join("src");
-        std::fs::create_dir_all(&src).expect("mkdir src");
-        std::fs::write(src.join("existing.rs"), "pub fn original() {}\n").expect("write existing");
-        std::fs::write(src.join("delete_me.rs"), "// remove\n").expect("write delete_me");
-
-        let ws = WorkspaceRoot::new(tmp.path()).expect("workspace");
-        let root = open_confined_workspace(&ws).expect("confined root");
-
-        let proposal = WorkspaceEditProposal {
-            operations: vec![
-                ProposedFileOperation::TextEdits {
-                    uri: path_to_file_uri(&src.join("existing.rs")),
-                    relative_path: "src/existing.rs".to_owned(),
-                    version: None,
-                    edits: vec![TextEdit {
-                        range: Range {
-                            start: Position {
-                                line: 0,
-                                character: 7,
-                            },
-                            end: Position {
-                                line: 0,
-                                character: 15,
-                            },
-                        },
-                        new_text: "modified".to_owned(),
-                        insert_text_format: None,
-                    }],
-                },
-                ProposedFileOperation::CreateFile {
-                    uri: path_to_file_uri(&src.join("created_first.rs")),
-                    relative_path: "src/created_first.rs".to_owned(),
-                    overwrite: false,
-                    ignore_if_exists: false,
-                },
-                ProposedFileOperation::DeleteFile {
-                    uri: path_to_file_uri(&src.join("delete_me.rs")),
-                    relative_path: "src/delete_me.rs".to_owned(),
-                    recursive: false,
-                    ignore_if_not_exists: false,
-                },
-                ProposedFileOperation::CreateFile {
-                    uri: path_to_file_uri(&src.join("concurrent.rs")),
-                    relative_path: "src/concurrent.rs".to_owned(),
-                    overwrite: false,
-                    ignore_if_exists: false,
-                },
-            ],
-            touched_files: vec![
-                "src/concurrent.rs".to_owned(),
-                "src/created_first.rs".to_owned(),
-                "src/delete_me.rs".to_owned(),
-                "src/existing.rs".to_owned(),
-            ],
-            total_text_edits: 1,
-        };
-
-        // Planning succeeds while `src/concurrent.rs` does not exist yet.
-        let plan = plan_proposal(&ws, &root, &proposal).expect("plan succeeds");
-
-        // Concurrent writer creates `src/concurrent.rs` before commit runs.
-        let concurrent_path = src.join("concurrent.rs");
-        std::fs::write(&concurrent_path, "precious concurrent content\n")
-            .expect("write concurrent");
-
-        let err = commit_plan(&root, &plan).expect_err("commit must fail on AlreadyExists");
-        assert!(matches!(err, LspError::Io(_)), "unexpected error: {err:?}");
-
-        // Prior mutations must be rolled back completely.
-        assert_eq!(
-            std::fs::read_to_string(src.join("existing.rs")).expect("read existing"),
-            "pub fn original() {}\n"
-        );
-        assert!(
-            !src.join("created_first.rs").exists(),
-            "created_first.rs must be removed during rollback"
-        );
-        assert_eq!(
-            std::fs::read_to_string(src.join("delete_me.rs")).expect("read delete_me"),
-            "// remove\n"
-        );
-
-        // Pre-existing concurrent file that `overwrite: false` refused to touch MUST remain intact!
-        assert_eq!(
-            std::fs::read_to_string(&concurrent_path).expect("concurrent file must survive"),
-            "precious concurrent content\n"
-        );
-    }
-
-    #[test]
-    fn commit_plan_failure_on_concurrent_rename_target_rolls_back_without_deleting_preexisting_file()
-     {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let src = tmp.path().join("src");
-        std::fs::create_dir_all(&src).expect("mkdir src");
-        std::fs::write(src.join("keep.rs"), "pub const V: u32 = 1;\n").expect("write keep");
-        std::fs::write(src.join("source.rs"), "pub fn source() {}\n").expect("write source");
-
-        let ws = WorkspaceRoot::new(tmp.path()).expect("workspace");
-        let root = open_confined_workspace(&ws).expect("confined root");
-
-        let proposal = WorkspaceEditProposal {
-            operations: vec![
-                ProposedFileOperation::TextEdits {
-                    uri: path_to_file_uri(&src.join("keep.rs")),
-                    relative_path: "src/keep.rs".to_owned(),
-                    version: None,
-                    edits: vec![TextEdit {
-                        range: Range {
-                            start: Position {
-                                line: 0,
-                                character: 19,
-                            },
-                            end: Position {
-                                line: 0,
-                                character: 20,
-                            },
-                        },
-                        new_text: "2".to_owned(),
-                        insert_text_format: None,
-                    }],
-                },
-                ProposedFileOperation::RenameFile {
-                    old_uri: path_to_file_uri(&src.join("source.rs")),
-                    old_relative_path: "src/source.rs".to_owned(),
-                    new_uri: path_to_file_uri(&src.join("dest.rs")),
-                    new_relative_path: "src/dest.rs".to_owned(),
-                    overwrite: false,
-                    ignore_if_exists: false,
-                },
-            ],
-            touched_files: vec![
-                "src/dest.rs".to_owned(),
-                "src/keep.rs".to_owned(),
-                "src/source.rs".to_owned(),
-            ],
-            total_text_edits: 1,
-        };
-
-        let plan = plan_proposal(&ws, &root, &proposal).expect("plan succeeds");
-
-        // Concurrent writer populates destination before commit.
-        let dest_path = src.join("dest.rs");
-        std::fs::write(&dest_path, "do not overwrite or delete\n").expect("write dest");
-
-        let err = commit_plan(&root, &plan).expect_err("rename with overwrite=false must fail");
-        assert!(matches!(err, LspError::Io(_)), "unexpected error: {err:?}");
-
-        assert_eq!(
-            std::fs::read_to_string(src.join("keep.rs")).expect("read keep"),
-            "pub const V: u32 = 1;\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(src.join("source.rs")).expect("read source"),
-            "pub fn source() {}\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&dest_path).expect("dest file must survive"),
-            "do not overwrite or delete\n"
-        );
-    }
-}
+mod tests;
