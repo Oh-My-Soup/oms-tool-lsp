@@ -9,16 +9,17 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
+use oms_tool_lsp::detect_workspace_cli_linters;
 use oms_tool_lsp::{
     BUILTIN_LSP_SERVERS, BiomeAdapter, CliLinterConfig, CliLinterKind, DiagnosticSeverity,
     LspError, LspExecutionMode, LspToolConfig, PatchedFileKind, Position, ProposedFileOperation,
     Range, RawWorkspaceEdit, SwiftLintAdapter, TextEdit, ToolchainKind, WorkspaceDiagnosticsConfig,
     WorkspaceDiagnosticsRunner, WorkspaceEditProposal, WorkspaceRoot, apply_text_edits_to_string,
-    apply_workspace_edit_proposal, builtin_servers_for_file, detect_workspace_cli_linters,
-    discover_workspace_servers, lookup_builtin_server, parse_biome_diagnostics_json,
-    parse_cargo_json_diagnostics, parse_go_diagnostics, parse_pyright_json_diagnostics,
-    parse_swiftlint_diagnostics_json, parse_tsc_diagnostics, path_to_file_uri,
-    preview_workspace_edit_proposal,
+    apply_workspace_edit_proposal, builtin_servers_for_file, discover_workspace_servers,
+    lookup_builtin_server, parse_biome_diagnostics_json, parse_cargo_json_diagnostics,
+    parse_go_diagnostics, parse_pyright_json_diagnostics, parse_swiftlint_diagnostics_json,
+    parse_tsc_diagnostics, path_to_file_uri, preview_workspace_edit_proposal,
 };
 use serde_json::json;
 
