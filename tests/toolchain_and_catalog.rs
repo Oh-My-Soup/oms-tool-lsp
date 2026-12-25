@@ -4,19 +4,33 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use oms_tool_lsp::{
-    BUILTIN_LSP_SERVERS, CliLinterKind, DiagnosticSeverity, LspError, LspExecutionMode,
-    LspToolConfig, PatchedFileKind, Position, ProposedFileOperation, Range, TextEdit,
-    ToolchainKind, WorkspaceDiagnosticsConfig, WorkspaceDiagnosticsRunner, WorkspaceEditProposal,
-    WorkspaceRoot, apply_text_edits_to_string, apply_workspace_edit_proposal,
-    builtin_servers_for_file, detect_workspace_cli_linters, discover_workspace_servers,
-    lookup_builtin_server, parse_biome_diagnostics_json, parse_cargo_json_diagnostics,
-    parse_go_diagnostics, parse_pyright_json_diagnostics, parse_swiftlint_diagnostics_json,
-    parse_tsc_diagnostics, path_to_file_uri, preview_workspace_edit_proposal,
+    BUILTIN_LSP_SERVERS, BiomeAdapter, CliLinterConfig, CliLinterKind, DiagnosticSeverity,
+    LspError, LspExecutionMode, LspToolConfig, PatchedFileKind, Position, ProposedFileOperation,
+    Range, SwiftLintAdapter, TextEdit, ToolchainKind, WorkspaceDiagnosticsConfig,
+    WorkspaceDiagnosticsRunner, WorkspaceEditProposal, WorkspaceRoot, apply_text_edits_to_string,
+    apply_workspace_edit_proposal, builtin_servers_for_file, detect_workspace_cli_linters,
+    discover_workspace_servers, lookup_builtin_server, parse_biome_diagnostics_json,
+    parse_cargo_json_diagnostics, parse_go_diagnostics, parse_pyright_json_diagnostics,
+    parse_swiftlint_diagnostics_json, parse_tsc_diagnostics, path_to_file_uri,
+    preview_workspace_edit_proposal,
 };
 use serde_json::json;
+
+const CLI_MODE: LspExecutionMode = if cfg!(windows) {
+    LspExecutionMode::CleanEnvProcess
+} else {
+    LspExecutionMode::OsConfined
+};
+
+fn mock_lsp_server_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_lsp_server"))
+}
 
 #[test]
 fn builtin_catalog_contains_all_default_servers_and_matches_file_extensions() {
@@ -505,33 +519,26 @@ async fn workspace_diagnostics_runner_detects_polyglot_toolchains() {
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_diagnostics_runner_executes_confined_checker_with_bounded_output() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = tmp.path().join("ws");
-    let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&ws).expect("mkdir ws");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
     std::fs::write(ws.join("tsconfig.json"), "{}").expect("write tsconfig.json");
 
-    // Portable POSIX sh checker that emits a TypeScript error and attempts an unauthorized write.
-    let fake_tsc = bin_dir.join("fake-tsc");
     let escape_marker = ws.join("must-not-be-written");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' 'src/app.ts(4,2): error TS2304: Cannot find name \"missing\".'\necho x > '{}' 2>/dev/null || true\nexit 1\n",
-        escape_marker.display()
-    );
-    std::fs::write(&fake_tsc, script).expect("write fake-tsc");
-    std::fs::set_permissions(&fake_tsc, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut cfg = WorkspaceDiagnosticsConfig::new(&ws)
+        .with_execution_mode(LspExecutionMode::OsConfined)
+        .with_program_override(ToolchainKind::TypeScript, mock_lsp_server_bin())
+        .with_max_output_bytes(4096);
+    cfg.allowed_env.push((
+        "OMS_MOCK_CLI_MODE".to_owned(),
+        "tsc_confined_escape".to_owned(),
+    ));
+    cfg.allowed_env.push((
+        "OMS_MOCK_ESCAPE_PATH".to_owned(),
+        escape_marker.to_string_lossy().into_owned(),
+    ));
 
-    let runner = WorkspaceDiagnosticsRunner::new(
-        WorkspaceDiagnosticsConfig::new(&ws)
-            .with_execution_mode(LspExecutionMode::OsConfined)
-            .with_program_override(ToolchainKind::TypeScript, &fake_tsc)
-            .with_extra_executable_path("/bin/sh")
-            .with_max_output_bytes(4096),
-    )
-    .expect("runner");
+    let runner = WorkspaceDiagnosticsRunner::new(cfg).expect("runner");
 
     let report = runner
         .run()
@@ -554,15 +561,9 @@ async fn workspace_diagnostics_runner_executes_confined_checker_with_bounded_out
 #[cfg(unix)]
 #[tokio::test]
 async fn cli_linter_adapters_detect_markers_and_run_biome_and_swiftlint_confined() {
-    use std::os::unix::fs::PermissionsExt;
-
-    use oms_tool_lsp::{BiomeAdapter, CliLinterConfig, SwiftLintAdapter};
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = tmp.path().join("ws");
-    let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
     std::fs::write(ws.join("biome.json"), "{}").expect("biome.json");
     std::fs::write(ws.join(".swiftlint.yml"), "").expect(".swiftlint.yml");
     std::fs::write(ws.join("src/index.ts"), "var x = 1;\n").expect("index.ts");
@@ -574,31 +575,15 @@ async fn cli_linter_adapters_detect_markers_and_run_biome_and_swiftlint_confined
         vec![CliLinterKind::Biome, CliLinterKind::SwiftLint]
     );
 
-    let fake_biome = bin_dir.join("fake-biome");
-    std::fs::write(
-        &fake_biome,
-        "#!/bin/sh\nif [ \"$1\" = \"format\" ]; then\n  printf 'const x = 1;\\n'\n  exit 0\nfi\nprintf '%s' '{\"diagnostics\":[{\"category\":\"lint/style/noVar\",\"severity\":\"error\",\"message\":\"Unexpected var\",\"location\":{\"path\":\"src/index.ts\",\"start\":{\"line\":1,\"column\":1},\"end\":{\"line\":1,\"column\":4}}}]}'\nexit 1\n",
-    )
-    .expect("write fake-biome");
-    std::fs::set_permissions(&fake_biome, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-    let fake_swiftlint = bin_dir.join("fake-swiftlint");
-    std::fs::write(
-        &fake_swiftlint,
-        "#!/bin/sh\nprintf '%s' '[{\"line\":1,\"character\":9,\"reason\":\"Avoid force unwrap\",\"rule_id\":\"force_unwrapping\",\"severity\":\"Error\"}]'\nexit 2\n",
-    )
-    .expect("write fake-swiftlint");
-    std::fs::set_permissions(&fake_swiftlint, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod");
-
     let root = WorkspaceRoot::new(&ws).expect("workspace root");
 
-    let biome = BiomeAdapter::new(
-        CliLinterConfig::for_workspace(CliLinterKind::Biome, &ws)
-            .with_program(&fake_biome)
-            .with_extra_executable_path("/bin/sh")
-            .with_execution_mode(LspExecutionMode::OsConfined),
-    );
+    let mut biome_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, &ws)
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(LspExecutionMode::OsConfined);
+    biome_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "biome".to_owned()));
+    let biome = BiomeAdapter::new(biome_cfg);
     let biome_lint = biome
         .lint_file(&root, "src/index.ts")
         .await
@@ -613,12 +598,13 @@ async fn cli_linter_adapters_detect_markers_and_run_biome_and_swiftlint_confined
         .expect("biome format");
     assert_eq!(formatted, "const x = 1;\n");
 
-    let swiftlint = SwiftLintAdapter::new(
-        CliLinterConfig::for_workspace(CliLinterKind::SwiftLint, &ws)
-            .with_program(&fake_swiftlint)
-            .with_extra_executable_path("/bin/sh")
-            .with_execution_mode(LspExecutionMode::OsConfined),
-    );
+    let mut swift_cfg = CliLinterConfig::for_workspace(CliLinterKind::SwiftLint, &ws)
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(LspExecutionMode::OsConfined);
+    swift_cfg
+        .allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "swiftlint".to_owned()));
+    let swiftlint = SwiftLintAdapter::new(swift_cfg);
     let swift_outcome = swiftlint
         .lint_file(&root, "src/App.swift")
         .await
@@ -628,6 +614,101 @@ async fn cli_linter_adapters_detect_markers_and_run_biome_and_swiftlint_confined
     assert_eq!(
         swift_outcome.diagnostics[0].code,
         Some(json!("force_unwrapping"))
+    );
+}
+
+#[tokio::test]
+async fn biome_format_streams_large_stdin_concurrently_without_pipe_deadlock() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = WorkspaceRoot::new(tmp.path()).expect("workspace root");
+
+    // 256 KiB payload exceeds OS pipe buffers on Linux, macOS, and Windows.
+    let payload = "a".repeat(256 * 1024);
+    let expected = "A".repeat(256 * 1024);
+
+    let mut cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(CLI_MODE)
+        .with_timeout(Duration::from_secs(10))
+        .with_max_output_bytes(512 * 1024);
+    cfg.allowed_env.push((
+        "OMS_MOCK_CLI_MODE".to_owned(),
+        "biome_streaming_format".to_owned(),
+    ));
+
+    let biome = BiomeAdapter::new(cfg);
+    let formatted = biome
+        .format_content(&root, "src/large.ts", &payload)
+        .await
+        .expect("streaming formatter must complete without full-pipe deadlock");
+    assert_eq!(formatted.len(), expected.len());
+    assert_eq!(formatted, expected);
+}
+
+#[tokio::test]
+async fn biome_format_times_out_when_child_stalls_on_large_stdin() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = WorkspaceRoot::new(tmp.path()).expect("workspace root");
+
+    // Large payload blocks stdin write once OS pipe buffer fills; timeout must fire promptly.
+    let payload = "a".repeat(256 * 1024);
+
+    let mut cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(CLI_MODE)
+        .with_timeout(Duration::from_millis(250));
+    cfg.allowed_env
+        .push(("OMS_MOCK_CLI_MODE".to_owned(), "biome_stall".to_owned()));
+
+    let biome = BiomeAdapter::new(cfg);
+    let err = biome
+        .format_content(&root, "src/stalled.ts", &payload)
+        .await
+        .expect_err("stalled formatter must time out instead of hanging stdin write_all");
+    assert!(
+        matches!(err, LspError::Timeout { .. }),
+        "expected Timeout error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn biome_format_reports_errors_on_nonzero_exit_and_truncated_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = WorkspaceRoot::new(tmp.path()).expect("workspace root");
+
+    let mut fail_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(CLI_MODE);
+    fail_cfg.allowed_env.push((
+        "OMS_MOCK_CLI_MODE".to_owned(),
+        "biome_format_fail".to_owned(),
+    ));
+    let failing = BiomeAdapter::new(fail_cfg);
+    let fail_err = failing
+        .format_content(&root, "src/bad.ts", "var x = ;\n")
+        .await
+        .expect_err("non-zero biome format exit must return Err");
+    assert!(
+        matches!(fail_err, LspError::Io(ref msg) if msg.contains("exit code 1") && msg.contains("syntax error")),
+        "expected exit code and stderr detail, got {fail_err:?}"
+    );
+
+    let mut trunc_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(CLI_MODE)
+        .with_max_output_bytes(1024);
+    trunc_cfg.allowed_env.push((
+        "OMS_MOCK_CLI_MODE".to_owned(),
+        "biome_format_oversize".to_owned(),
+    ));
+    let truncating = BiomeAdapter::new(trunc_cfg);
+    let trunc_err = truncating
+        .format_content(&root, "src/big.ts", "var x = 1;\n")
+        .await
+        .expect_err("truncated biome format stdout must return Err");
+    assert!(
+        matches!(trunc_err, LspError::Protocol(ref msg) if msg.contains("max_output_bytes")),
+        "expected Protocol truncation error, got {trunc_err:?}"
     );
 }
 

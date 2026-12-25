@@ -14,12 +14,13 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 use oms_tool_lsp::{
-    FormatStatus, LSP_TOOL_ID, LspCapabilityFeature, LspClientConfig, LspClientState, LspError,
-    LspExecutionMode, LspMuxClient, LspTool, LspToolConfig, LspWritethroughOptions,
-    LspWritethroughService, Position, ProposedFileOperation, ReconcileOutcome,
-    apply_workspace_edit_proposal, byte_offset_for_utf16_col, is_allowed_raw_lsp_method,
-    parse_symbol_spec, path_to_file_uri, resolve_symbol_column_in_line,
-    resolve_symbol_position_in_text, utf16_col_for_byte_offset, validate_raw_lsp_method,
+    BiomeAdapter, CliLinterAdapter, CliLinterConfig, CliLinterKind, FormatStatus, LSP_TOOL_ID,
+    LspCapabilityFeature, LspClientConfig, LspClientState, LspError, LspExecutionMode,
+    LspMuxClient, LspTool, LspToolConfig, LspWritethroughOptions, LspWritethroughService, Position,
+    ProposedFileOperation, ReconcileOutcome, apply_workspace_edit_proposal,
+    byte_offset_for_utf16_col, is_allowed_raw_lsp_method, parse_symbol_spec, path_to_file_uri,
+    resolve_symbol_column_in_line, resolve_symbol_position_in_text, utf16_col_for_byte_offset,
+    validate_raw_lsp_method,
 };
 use serde_json::{Value, json};
 
@@ -934,6 +935,231 @@ async fn writethrough_service_formats_syncs_and_collects_fresh_diagnostics() {
     assert_eq!(clean_outcome.error_count, 0);
     assert_eq!(clean_outcome.warning_count, 0);
     assert_eq!(clean_outcome.summary, "OK");
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn raw_request_enforces_capability_scope_and_validates_params_before_spawning_server() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(src.join("allowed.rs"), "pub fn a() {}\n").expect("write allowed.rs");
+    std::fs::write(src.join("other.rs"), "pub fn b() {}\n").expect("write other.rs");
+
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(SERVER_MODE),
+    );
+    let other_uri = path_to_file_uri(&src.join("other.rs"));
+
+    // 1. Combining `file`/`uri` with explicit `params` or `payload` is rejected fail-closed.
+    let combined_params = json!({
+        "op": "request",
+        "method": "textDocument/declaration",
+        "file": "src/allowed.rs",
+        "params": {
+            "textDocument": { "uri": other_uri },
+            "position": { "line": 0, "character": 0 }
+        }
+    });
+    assert!(matches!(
+        tool.invocation_capabilities(&combined_params),
+        Err(SdkError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        tool.execute(make_invocation(1, combined_params, Vec::new()), make_ctx(1))
+            .await,
+        Err(SdkError::InvalidArgument(_))
+    ));
+
+    let combined_payload = json!({
+        "op": "request",
+        "method": "textDocument/declaration",
+        "uri": path_to_file_uri(&src.join("allowed.rs")),
+        "payload": serde_json::to_string(&json!({
+            "textDocument": { "uri": other_uri }
+        }))
+        .expect("serialize payload")
+    });
+    assert!(matches!(
+        tool.invocation_capabilities(&combined_payload),
+        Err(SdkError::InvalidArgument(_))
+    ));
+
+    // 2. Explicit `params` requests whole-workspace FsRead (subpath = None).
+    let explicit_caps = tool
+        .invocation_capabilities(&json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": {
+                "textDocument": { "uri": other_uri },
+                "position": { "line": 0, "character": 0 }
+            }
+        }))
+        .expect("valid explicit params capabilities");
+    assert!(
+        explicit_caps
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::FsRead { subpath: None, .. }))
+    );
+
+    // 3. Denied methods and URI containment bypasses fail closed BEFORE spawning any server,
+    //    even when execute() is invoked directly without invocation_capabilities().
+    let blocked_calls = [
+        json!({
+            "op": "request",
+            "method": "workspace/executeCommand",
+            "params": { "command": "id" }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "textDocument": { "uri": "FILE:///etc/passwd" } }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "extra": " file:///etc/passwd" }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "extra": "file:/etc/passwd" }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "uris": ["/etc/passwd"] }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "fileUri": "../escape.rs" }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "document_uri": "/etc/passwd" }
+        }),
+        json!({
+            "op": "request",
+            "method": "textDocument/declaration",
+            "params": { "path": "/etc/passwd" }
+        }),
+    ];
+
+    for (idx, args) in blocked_calls.into_iter().enumerate() {
+        assert!(
+            matches!(
+                tool.invocation_capabilities(&args),
+                Err(SdkError::CapabilityDenied(_))
+            ),
+            "invocation_capabilities must deny {args}"
+        );
+        let call_id = u64::try_from(idx).unwrap_or(0).saturating_add(10);
+        let direct = tool
+            .execute(
+                make_invocation(call_id, args.clone(), Vec::new()),
+                make_ctx(call_id),
+            )
+            .await;
+        assert!(
+            matches!(direct, Err(SdkError::CapabilityDenied(_))),
+            "direct execute must deny {args}, got {direct:?}"
+        );
+    }
+
+    let status = tool
+        .session_status(SessionId::initial())
+        .await
+        .expect("status");
+    assert_eq!(
+        status.running_server_count, 0,
+        "invalid or denied raw requests must never spawn a language server"
+    );
+}
+
+#[tokio::test]
+async fn writethrough_service_reports_failed_format_status_when_biome_fails_or_truncates() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(src.join("index.ts"), "var x = 1;\n").expect("write index.ts");
+
+    let client = Arc::new(
+        LspMuxClient::spawn_clean_env(
+            tmp.path(),
+            mock_lsp_server_bin(),
+            std::iter::empty::<&str>(),
+            None,
+            LspClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .expect("spawn mock lsp"),
+    );
+
+    // Non-zero exit from Biome formatter must surface as FormatStatus::Failed, not Unchanged.
+    let mut fail_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(SERVER_MODE);
+    fail_cfg.allowed_env.push((
+        "OMS_MOCK_CLI_MODE".to_owned(),
+        "biome_format_fail".to_owned(),
+    ));
+    let failing_service = LspWritethroughService::new(Arc::clone(&client))
+        .with_cli_linter(CliLinterAdapter::Biome(BiomeAdapter::new(fail_cfg)));
+
+    let fail_outcome = failing_service
+        .format_and_diagnose_file(
+            "src/index.ts",
+            "var x = 1;\n",
+            Some(LspWritethroughOptions {
+                enable_format: true,
+                enable_diagnostics: false,
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("writethrough completes with Failed format status");
+    assert!(
+        matches!(fail_outcome.format_status, FormatStatus::Failed(ref msg) if msg.contains("exit code 1")),
+        "expected FormatStatus::Failed, got {:?}",
+        fail_outcome.format_status
+    );
+    assert_eq!(fail_outcome.final_content, "var x = 1;\n");
+
+    // Truncated stdout from Biome formatter must also surface as FormatStatus::Failed.
+    let mut trunc_cfg = CliLinterConfig::for_workspace(CliLinterKind::Biome, tmp.path())
+        .with_program(mock_lsp_server_bin())
+        .with_execution_mode(SERVER_MODE)
+        .with_max_output_bytes(1024);
+    trunc_cfg.allowed_env.push((
+        "OMS_MOCK_CLI_MODE".to_owned(),
+        "biome_format_oversize".to_owned(),
+    ));
+    let trunc_service = LspWritethroughService::new(Arc::clone(&client))
+        .with_cli_linter(CliLinterAdapter::Biome(BiomeAdapter::new(trunc_cfg)));
+
+    let trunc_outcome = trunc_service
+        .format_and_diagnose_file(
+            "src/index.ts",
+            "var x = 1;\n",
+            Some(LspWritethroughOptions {
+                enable_format: true,
+                enable_diagnostics: false,
+                ..LspWritethroughOptions::default()
+            }),
+        )
+        .await
+        .expect("writethrough completes with Failed format status on truncation");
+    assert!(
+        matches!(trunc_outcome.format_status, FormatStatus::Failed(ref msg) if msg.contains("max_output_bytes")),
+        "expected FormatStatus::Failed on truncation, got {:?}",
+        trunc_outcome.format_status
+    );
+    assert_eq!(trunc_outcome.final_content, "var x = 1;\n");
 
     client.shutdown().await.expect("shutdown");
 }
