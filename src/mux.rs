@@ -570,7 +570,7 @@ impl LspMuxClient {
 
         let open_document_count = self.open_docs.lock().await.len();
         let (tracked_diagnostic_files, total_errors, total_warnings) = {
-            let snapshots = self.connection.lock_ledger().all_snapshots();
+            let snapshots = self.connection.lock_diagnostics().ledger.all_snapshots();
             let mut errors: usize = 0;
             let mut warnings: usize = 0;
             for snap in &snapshots {

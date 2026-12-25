@@ -197,10 +197,10 @@ impl DiagnosticsLedger {
 
         for diag in &diagnostics {
             match diag.severity.unwrap_or(DiagnosticSeverity::Error) {
-                DiagnosticSeverity::Error => error_count += 1,
-                DiagnosticSeverity::Warning => warning_count += 1,
-                DiagnosticSeverity::Information => info_count += 1,
-                DiagnosticSeverity::Hint => hint_count += 1,
+                DiagnosticSeverity::Error => error_count = error_count.saturating_add(1),
+                DiagnosticSeverity::Warning => warning_count = warning_count.saturating_add(1),
+                DiagnosticSeverity::Information => info_count = info_count.saturating_add(1),
+                DiagnosticSeverity::Hint => hint_count = hint_count.saturating_add(1),
             }
             let id_key = diag.identity_key();
             let is_new = prev_seen.is_none_or(|seen| !seen.contains(&id_key));
@@ -230,6 +230,33 @@ impl DiagnosticsLedger {
         };
         self.entries.insert(uri, snapshot.clone());
         snapshot
+    }
+
+    /// Remove any tracked diagnostics and deduplication state for a normalized `file://` URI
+    /// (for example when a document is closed, deleted, or renamed away).
+    ///
+    /// Returns `true` if any ledger entry or deduplication state was removed.
+    pub fn clear(&mut self, uri: &str) -> bool {
+        let removed_entry = self.entries.remove(uri).is_some();
+        let removed_seen = self.seen_identities.remove(uri).is_some();
+        if removed_entry || removed_seen {
+            self.seq = self.seq.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove a tracked snapshot for `uri` only if its `update_seq` is at or before `max_seq`.
+    ///
+    /// Used when reopening a document to discard pre-open diagnostics without disturbing reports
+    /// published in response to the reopen.
+    pub(crate) fn clear_if_at_or_before(&mut self, uri: &str, max_seq: u64) -> bool {
+        let is_stale = self
+            .entries
+            .get(uri)
+            .is_some_and(|snapshot| snapshot.update_seq <= max_seq);
+        if is_stale { self.clear(uri) } else { false }
     }
 
     /// Query the latest diagnostics snapshot for a normalized `file://` URI.
@@ -335,7 +362,8 @@ pub enum ProposedFileOperation {
 /// Guarantees:
 /// - **Zero direct filesystem mutation** by `oms-tool-lsp`.
 /// - Every target URI (including `oldUri` and `newUri` on renames) has been lexically and
-///   canonically verified to lie inside `workspace_root` and outside protected `.git/` metadata.
+///   canonically verified to lie inside `workspace_root` and outside protected `.git`/`.oms`/`.oms-*`
+///   reserved metadata.
 /// - Every text edit batch is validated free of snippet injection (`insertTextFormat == 2`)
 ///   and free of overlapping ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,8 +375,8 @@ pub struct WorkspaceEditProposal {
 
 impl WorkspaceEditProposal {
     /// Validate and construct an immutable [`WorkspaceEditProposal`] from an untrusted server
-    /// [`RawWorkspaceEdit`], failing closed if ANY URI escapes `workspace_root`, touches `.git`,
-    /// uses snippet edits, or contains overlapping edit ranges.
+    /// [`RawWorkspaceEdit`], failing closed if ANY URI escapes `workspace_root`, touches reserved
+    /// `.git`/`.oms`/`.oms-*` metadata, uses snippet edits, or contains overlapping edit ranges.
     pub fn from_raw(workspace: &WorkspaceRoot, raw: &RawWorkspaceEdit) -> Result<Self, LspError> {
         let mut operations = Vec::new();
         let mut touched_set = BTreeSet::new();

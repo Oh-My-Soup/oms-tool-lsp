@@ -231,8 +231,9 @@ impl LspMuxClient {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
         self.reconcile_file_from_disk(&contained.uri).await?;
         let file_diags = {
-            let ledger = self.connection.lock_ledger();
-            ledger
+            let state = self.connection.lock_diagnostics();
+            state
+                .ledger
                 .get(&contained.uri)
                 .map_or_default(|snapshot| snapshot.diagnostics.clone())
         };
@@ -455,7 +456,8 @@ impl LspMuxClient {
     }
 
     /// Notify the language server after a file rename has been committed (`textDocument/didClose`
-    /// on the old URI if open + `workspace/didRenameFiles`).
+    /// on the old URI if open + `workspace/didRenameFiles`) and clear any diagnostics still tracked
+    /// under the old URI.
     pub async fn did_rename_files(
         &self,
         old_uri_or_path: &str,
@@ -473,7 +475,9 @@ impl LspMuxClient {
                 }]
             }),
         )
-        .await
+        .await?;
+        self.connection.clear_diagnostics(&old_contained.uri);
+        Ok(())
     }
 
     /// Request document formatting edits (`textDocument/formatting`) without mutating disk.

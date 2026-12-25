@@ -199,7 +199,10 @@ impl LspWritethroughService {
                 if !linter.handles_file(&contained.abs_path) {
                     continue;
                 }
-                match linter.lint_file(workspace, &contained.uri).await {
+                match linter
+                    .lint_content(workspace, &contained.uri, &final_content)
+                    .await
+                {
                     Ok(outcome) => {
                         if outcome.incomplete || outcome.timed_out {
                             diagnostics_verified = false;
@@ -217,6 +220,7 @@ impl LspWritethroughService {
         }
 
         let diagnostics = deduplicate_diagnostics(diagnostics, MAX_WRITETHROUGH_DIAGNOSTICS);
+        let fresh_messages = deduplicate_messages(fresh_messages, MAX_WRITETHROUGH_DIAGNOSTICS);
         let mut error_count: usize = 0;
         let mut warning_count: usize = 0;
         for diag in &diagnostics {
@@ -329,6 +333,20 @@ fn deduplicate_diagnostics(diagnostics: Vec<Diagnostic>, limit: usize) -> Vec<Di
         );
         if seen.insert(key) {
             out.push(diag);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn deduplicate_messages(messages: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(messages.len().min(limit));
+    for message in messages {
+        if seen.insert(message.clone()) {
+            out.push(message);
             if out.len() >= limit {
                 break;
             }

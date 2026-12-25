@@ -70,9 +70,13 @@ impl LspMuxClient {
             .unwrap_or_else(|| infer_language_id(&contained.abs_path))
             .to_owned();
         let mut docs = self.open_docs.lock().await;
-        let previous = docs.get(&contained.uri);
+        let previous = docs.get(&contained.uri).cloned();
+        let version_floor = previous.as_ref().map_or_else(
+            || self.connection.closed_version_floor(&contained.uri),
+            |open| open.version,
+        );
         let mut document = OpenDocumentState {
-            version: next_version(previous, None)?,
+            version: next_version(version_floor, None)?,
             uri: contained.uri,
             relative_path: contained.relative_path,
             language_id,
@@ -80,22 +84,28 @@ impl LspMuxClient {
             reports_before: 0,
             disk_hash,
         };
-        let queued = match previous {
+        let (queued, opened_fresh) = match &previous {
             Some(open) if open.language_id == document.language_id => {
-                self.queue_change(&document).await?
+                (self.queue_change(&document).await?, false)
             }
-            Some(_) => {
+            Some(open) => {
                 self.queue_notification(
                     "textDocument/didClose",
                     json!({ "textDocument": { "uri": document.uri } }),
                 )
                 .await?;
                 docs.remove(&document.uri);
-                self.queue_open(&document).await?
+                self.connection
+                    .record_document_closed(&document.uri, open.version);
+                (self.queue_open(&document).await?, true)
             }
-            None => self.queue_open(&document).await?,
+            None => (self.queue_open(&document).await?, true),
         };
-        document.reports_before = self.connection.lock_ledger().update_seq();
+        document.reports_before = queued.reports_before();
+        if opened_fresh {
+            self.connection
+                .clear_diagnostics_up_to(&document.uri, document.reports_before);
+        }
         docs.insert(document.uri.clone(), document.clone());
         drop(docs);
         queued.written("textDocument/didOpen").await?;
@@ -126,8 +136,12 @@ impl LspMuxClient {
                 contained.relative_path
             )));
         }
+        let version_floor = previous.map_or_else(
+            || self.connection.closed_version_floor(&contained.uri),
+            |open| open.version,
+        );
         let mut document = OpenDocumentState {
-            version: next_version(previous, explicit_version)?,
+            version: next_version(version_floor, explicit_version)?,
             language_id: previous.map_or_else(
                 || infer_language_id(&contained.abs_path).to_owned(),
                 |open| open.language_id.clone(),
@@ -138,12 +152,17 @@ impl LspMuxClient {
             reports_before: 0,
             disk_hash,
         };
-        let queued = if previous.is_some() {
+        let was_open = previous.is_some();
+        let queued = if was_open {
             self.queue_change(&document).await?
         } else {
             self.queue_open(&document).await?
         };
-        document.reports_before = self.connection.lock_ledger().update_seq();
+        document.reports_before = queued.reports_before();
+        if !was_open {
+            self.connection
+                .clear_diagnostics_up_to(&document.uri, document.reports_before);
+        }
         docs.insert(document.uri.clone(), document.clone());
         drop(docs);
         queued.written("textDocument/didChange").await?;
@@ -154,9 +173,9 @@ impl LspMuxClient {
     pub async fn did_close(&self, uri_or_path: &str) -> Result<bool, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
         let mut docs = self.open_docs.lock().await;
-        if !docs.contains_key(&contained.uri) {
+        let Some(closed_version) = docs.get(&contained.uri).map(|doc| doc.version) else {
             return Ok(false);
-        }
+        };
         let queued = self
             .queue_notification(
                 "textDocument/didClose",
@@ -164,6 +183,8 @@ impl LspMuxClient {
             )
             .await?;
         docs.remove(&contained.uri);
+        self.connection
+            .record_document_closed(&contained.uri, closed_version);
         drop(docs);
         queued.written("textDocument/didClose").await?;
         Ok(true)
@@ -207,17 +228,21 @@ impl LspMuxClient {
             (None, None) => Ok(ReconcileOutcome::NotOnDisk),
             (None, Some(text)) => {
                 let disk_hash = Some(fnv1a_64(text.as_bytes()));
+                let version_floor = self.connection.closed_version_floor(&contained.uri);
+                let version = next_version(version_floor, None)?;
                 let mut document = OpenDocumentState {
                     uri: contained.uri,
                     relative_path: contained.relative_path,
                     language_id: infer_language_id(&contained.abs_path).to_owned(),
-                    version: 1,
+                    version,
                     text,
                     reports_before: 0,
                     disk_hash,
                 };
                 let queued = self.queue_open(&document).await?;
-                document.reports_before = self.connection.lock_ledger().update_seq();
+                document.reports_before = queued.reports_before();
+                self.connection
+                    .clear_diagnostics_up_to(&document.uri, document.reports_before);
                 let version = document.version;
                 docs.insert(document.uri.clone(), document);
                 drop(docs);
@@ -235,7 +260,7 @@ impl LspMuxClient {
                     }
                     return Ok(ReconcileOutcome::Unchanged);
                 }
-                let next_ver = next_version(Some(&existing), None)?;
+                let next_ver = next_version(existing.version, None)?;
                 let mut document = OpenDocumentState {
                     uri: existing.uri,
                     relative_path: existing.relative_path,
@@ -246,7 +271,7 @@ impl LspMuxClient {
                     disk_hash: Some(current_hash),
                 };
                 let queued = self.queue_change(&document).await?;
-                document.reports_before = self.connection.lock_ledger().update_seq();
+                document.reports_before = queued.reports_before();
                 let version = document.version;
                 docs.insert(document.uri.clone(), document);
                 drop(docs);
@@ -264,6 +289,8 @@ impl LspMuxClient {
                     )
                     .await?;
                 docs.remove(&contained.uri);
+                self.connection
+                    .record_document_closed(&contained.uri, existing.version);
                 drop(docs);
                 queued.written("textDocument/didClose").await?;
                 Ok(ReconcileOutcome::Closed)
@@ -373,16 +400,12 @@ impl LspMuxClient {
     }
 }
 
-/// The requested version, or the one after `previous`.
-fn next_version(
-    previous: Option<&OpenDocumentState>,
-    requested: Option<i64>,
-) -> Result<i64, LspError> {
-    let current = previous.map_or(0, |open| open.version);
-    let version = requested.unwrap_or(current.saturating_add(1));
-    if version <= current {
+/// The requested version, or the one strictly after `current_floor`.
+fn next_version(current_floor: i64, requested: Option<i64>) -> Result<i64, LspError> {
+    let version = requested.unwrap_or(current_floor.saturating_add(1));
+    if version <= current_floor {
         return Err(LspError::InvalidArgument(format!(
-            "did_change version {version} must be strictly greater than current version {current}"
+            "did_change version {version} must be strictly greater than current version {current_floor}"
         )));
     }
     if version > MAX_VERSION {

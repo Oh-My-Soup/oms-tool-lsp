@@ -7,10 +7,12 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::indexing_slicing, reason = "test code")]
 
+mod cli_modes;
+
 use std::{
     collections::BTreeMap,
     env,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Write},
 };
 
 use serde_json::{Value, json};
@@ -807,90 +809,8 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
     Ok(())
 }
 
-fn maybe_run_mock_cli_mode() -> Option<i32> {
-    let mode = env::var("OMS_MOCK_CLI_MODE").ok()?;
-    let args: Vec<String> = env::args().skip(1).collect();
-    let code = run_mock_cli_mode(&mode, &args).unwrap_or(1);
-    Some(code)
-}
-
-fn run_mock_cli_mode(mode: &str, args: &[String]) -> io::Result<i32> {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    match mode {
-        "tsc_confined_escape" => {
-            stdout.write_all(b"src/app.ts(4,2): error TS2304: Cannot find name \"missing\".\n")?;
-            stdout.flush()?;
-            let escape_path = env::var("OMS_MOCK_ESCAPE_PATH")
-                .unwrap_or_else(|_| "must-not-be-written".to_owned());
-            if std::fs::write(&escape_path, b"x").is_ok() {
-                return Ok(2);
-            }
-            Ok(1)
-        }
-        "biome" => {
-            if args.first().map(String::as_str) == Some("format") {
-                let mut input = String::new();
-                io::stdin().lock().read_to_string(&mut input)?;
-                let formatted = input.replace("var ", "const ");
-                stdout.write_all(formatted.as_bytes())?;
-                stdout.flush()?;
-                Ok(0)
-            } else {
-                stdout.write_all(
-                    br#"{"diagnostics":[{"category":"lint/style/noVar","severity":"error","message":"Unexpected var","location":{"path":"src/index.ts","start":{"line":1,"column":1},"end":{"line":1,"column":4}}}]}"#,
-                )?;
-                stdout.flush()?;
-                Ok(1)
-            }
-        }
-        "swiftlint" => {
-            stdout.write_all(
-                br#"[{"line":1,"character":9,"reason":"Avoid force unwrap","rule_id":"force_unwrapping","severity":"Error"}]"#,
-            )?;
-            stdout.flush()?;
-            Ok(2)
-        }
-        "biome_streaming_format" => {
-            let mut stdin = io::stdin().lock();
-            let mut buf = [0u8; 4096];
-            loop {
-                let read_len = stdin.read(&mut buf)?;
-                if read_len == 0 {
-                    break;
-                }
-                for byte in &mut buf[..read_len] {
-                    if *byte == b'a' {
-                        *byte = b'A';
-                    }
-                }
-                stdout.write_all(&buf[..read_len])?;
-                stdout.flush()?;
-            }
-            Ok(0)
-        }
-        "biome_stall" => loop {
-            std::thread::park();
-        },
-        "biome_format_fail" => {
-            stderr.write_all(b"syntax error: unexpected token\n")?;
-            stderr.flush()?;
-            Ok(1)
-        }
-        "biome_format_oversize" => {
-            let chunk = [b'x'; 4096];
-            for _ in 0..4 {
-                stdout.write_all(&chunk)?;
-            }
-            stdout.flush()?;
-            Ok(0)
-        }
-        _ => Ok(1),
-    }
-}
-
 fn main() {
-    if let Some(code) = maybe_run_mock_cli_mode() {
+    if let Some(code) = cli_modes::maybe_run_mock_cli_mode() {
         std::process::exit(code);
     }
 

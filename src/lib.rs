@@ -13,7 +13,8 @@
 //! - Servers run in the OS sandbox unless [`LspExecutionMode::CleanEnvProcess`] is chosen. If the
 //!   system cannot confine a server, it is not started.
 //! - Strict lexical + canonical `file://` URI containment rejecting `..`, non-`file://` schemes,
-//!   outside-workspace targets (`file:///etc/passwd`, `~/.bashrc`), and protected `.git/` edits.
+//!   outside-workspace targets (`file:///etc/passwd`, `~/.bashrc`), and protected `.git`/`.oms`
+//!   reserved metadata edits.
 //! - `rename`, `rename_file`, and `code_action` return validated immutable [`WorkspaceEditProposal`]s
 //!   and never mutate workspace files directly inside [`LspTool`].
 

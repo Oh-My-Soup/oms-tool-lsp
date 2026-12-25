@@ -2,7 +2,7 @@
 //! the diagnostics that the server publishes.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -37,6 +37,65 @@ const MAX_QUEUED_MESSAGES: usize = 64;
 /// How long the server may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After that
 /// it counts as one that does not read its input. Many requests at once are no fault.
 const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum distinct closed document URIs whose version floors are stored individually before
+/// folding the lowest closed version into a monotonic fallback floor.
+const MAX_TRACKED_CLOSED_VERSIONS: usize = 4096;
+
+/// Bounded per-URI version floor tracker preserving monotonic document versions across close/reopen.
+#[derive(Debug, Default)]
+struct ClosedVersionTracker {
+    per_uri: BTreeMap<String, i64>,
+    evicted_max_version: i64,
+}
+
+impl ClosedVersionTracker {
+    fn record_closed(&mut self, uri: &str, version: i64) {
+        let floored = version.max(self.evicted_max_version);
+        if let Some(existing) = self.per_uri.get_mut(uri) {
+            *existing = (*existing).max(floored);
+            return;
+        }
+        if self.per_uri.len() < MAX_TRACKED_CLOSED_VERSIONS {
+            self.per_uri.insert(uri.to_owned(), floored);
+            return;
+        }
+        let min_entry = self
+            .per_uri
+            .iter()
+            .min_by_key(|(_, ver)| **ver)
+            .map(|(key, ver)| (key.clone(), *ver));
+        if let Some((min_uri, min_version)) = min_entry {
+            if floored <= min_version {
+                self.evicted_max_version = self.evicted_max_version.max(floored);
+            } else {
+                self.per_uri.remove(&min_uri);
+                self.evicted_max_version = self.evicted_max_version.max(min_version);
+                self.per_uri.insert(uri.to_owned(), floored);
+            }
+        } else {
+            self.evicted_max_version = self.evicted_max_version.max(floored);
+        }
+    }
+
+    fn reopen_version_floor(&self, uri: &str) -> i64 {
+        self.per_uri
+            .get(uri)
+            .copied()
+            .unwrap_or(0)
+            .max(self.evicted_max_version)
+    }
+
+    fn explicit_closed_version(&self, uri: &str) -> Option<i64> {
+        self.per_uri.get(uri).copied()
+    }
+}
+
+/// Synchronized diagnostic ledger plus closed-document version floors.
+pub(super) struct DiagnosticsState {
+    pub(super) ledger: DiagnosticsLedger,
+    closed_versions: ClosedVersionTracker,
+}
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -110,9 +169,16 @@ pub(super) struct QueuedMessage<'a> {
     /// How long sending it may take, with the wait for room in the queue.
     timeout: Duration,
     started: Instant,
+    /// `DiagnosticsLedger::update_seq` captured atomically when the message entered the send queue.
+    reports_before: u64,
 }
 
 impl QueuedMessage<'_> {
+    /// Ledger sequence counter captured when this message entered the outgoing queue.
+    pub(super) const fn reports_before(&self) -> u64 {
+        self.reports_before
+    }
+
     /// Wait until it is written, for the rest of its time.
     pub(super) async fn written(self, method: &str) -> Result<(), LspError> {
         let left = self.timeout.saturating_sub(self.started.elapsed());
@@ -175,7 +241,7 @@ pub(super) struct Connection {
     max_frame_bytes: usize,
     /// The requests without an answer, by their ID.
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
-    ledger: Mutex<DiagnosticsLedger>,
+    diagnostics: Mutex<DiagnosticsState>,
     /// Notified after new diagnostics and at the end of the connection.
     pub(super) changed: Notify,
     /// Set once, when the connection ends.
@@ -195,7 +261,10 @@ impl Connection {
             messages,
             max_frame_bytes,
             pending: Mutex::new(HashMap::new()),
-            ledger: Mutex::new(DiagnosticsLedger::new()),
+            diagnostics: Mutex::new(DiagnosticsState {
+                ledger: DiagnosticsLedger::new(),
+                closed_versions: ClosedVersionTracker::default(),
+            }),
             changed: Notify::new(),
             fault: OnceLock::new(),
             next_id: AtomicU64::new(1),
@@ -207,8 +276,36 @@ impl Connection {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn lock_ledger(&self) -> MutexGuard<'_, DiagnosticsLedger> {
-        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn lock_diagnostics(&self) -> MutexGuard<'_, DiagnosticsState> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Highest closed document version floor for `uri`, ensuring reopened versions stay monotonic.
+    pub(super) fn closed_version_floor(&self, uri: &str) -> i64 {
+        self.lock_diagnostics()
+            .closed_versions
+            .reopen_version_floor(uri)
+    }
+
+    /// Clear `uri` from the diagnostics ledger and fence its closed version against late frames.
+    pub(super) fn record_document_closed(&self, uri: &str, version: i64) {
+        let mut state = self.lock_diagnostics();
+        state.ledger.clear(uri);
+        state.closed_versions.record_closed(uri, version);
+    }
+
+    /// Remove any tracked diagnostics for `uri` (for example after a file is renamed away).
+    pub(super) fn clear_diagnostics(&self, uri: &str) {
+        self.lock_diagnostics().ledger.clear(uri);
+    }
+
+    /// Remove stale pre-open diagnostics for `uri` whose sequence is at or before `max_seq`.
+    pub(super) fn clear_diagnostics_up_to(&self, uri: &str, max_seq: u64) {
+        self.lock_diagnostics()
+            .ledger
+            .clear_if_at_or_before(uri, max_seq);
     }
 
     /// # Errors
@@ -253,13 +350,22 @@ impl Connection {
             written: sender,
         };
         let queued = async {
-            match self.messages.send(outgoing).await {
-                Ok(()) => Ok(QueuedMessage {
-                    connection: self,
-                    written,
-                    timeout,
-                    started,
-                }),
+            match self.messages.reserve().await {
+                Ok(permit) => {
+                    let reports_before = {
+                        let state = self.lock_diagnostics();
+                        let seq = state.ledger.update_seq();
+                        permit.send(outgoing);
+                        seq
+                    };
+                    Ok(QueuedMessage {
+                        connection: self,
+                        written,
+                        timeout,
+                        started,
+                        reports_before,
+                    })
+                }
                 Err(_closed) => Err(self.end_reason().await),
             }
         };
@@ -416,7 +522,7 @@ impl Connection {
         }
     }
 
-    /// Files outside the workspace are ignored.
+    /// Files outside the workspace and stale pre-close versioned notifications are ignored.
     fn record_diagnostics(&self, params: Value) {
         let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(params) else {
             return;
@@ -424,12 +530,25 @@ impl Connection {
         let Ok(contained) = self.workspace.resolve_contained(&params.uri) else {
             return;
         };
-        self.lock_ledger().record(
-            contained.uri,
-            contained.relative_path,
-            params.version,
-            params.diagnostics,
-        );
+        {
+            let mut state = self.lock_diagnostics();
+            if let (Some(version), Some(closed_floor)) = (
+                params.version,
+                state
+                    .closed_versions
+                    .explicit_closed_version(&contained.uri),
+            ) {
+                if version <= closed_floor {
+                    return;
+                }
+            }
+            state.ledger.record(
+                contained.uri,
+                contained.relative_path,
+                params.version,
+                params.diagnostics,
+            );
+        }
         self.changed.notify_waiters();
     }
 
@@ -576,6 +695,26 @@ mod tests {
         assert!(
             matches!(&written, Err(LspError::Timeout { .. })),
             "{written:?}"
+        );
+    }
+
+    #[test]
+    fn closed_version_tracker_eviction_stays_bounded_and_preserves_monotonic_floor() {
+        let mut tracker = ClosedVersionTracker::default();
+        tracker.record_closed("file:///ws/high.rs", 25);
+        for index in 0..(MAX_TRACKED_CLOSED_VERSIONS + 16) {
+            tracker.record_closed(&format!("file:///ws/doc_{index}.rs"), 2);
+        }
+        assert!(tracker.per_uri.len() <= MAX_TRACKED_CLOSED_VERSIONS);
+        assert_eq!(tracker.reopen_version_floor("file:///ws/high.rs"), 25);
+        assert!(tracker.reopen_version_floor("file:///ws/doc_0.rs") >= 2);
+        assert_eq!(
+            tracker.explicit_closed_version("file:///ws/high.rs"),
+            Some(25)
+        );
+        assert_eq!(
+            tracker.explicit_closed_version("file:///ws/never_closed.rs"),
+            None
         );
     }
 }

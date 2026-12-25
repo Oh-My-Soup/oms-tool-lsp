@@ -4,6 +4,8 @@
 //! Runs Biome and `SwiftLint` as bounded, workspace-confined subprocesses and parses their JSON
 //! output into standard LSP 3.17 [`Diagnostic`]s.
 
+mod parsers;
+
 use std::{
     collections::BTreeSet,
     env,
@@ -18,16 +20,16 @@ use oms_confinement::{
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_platform_user::canonicalize;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
+pub use self::parsers::{parse_biome_diagnostics_json, parse_swiftlint_diagnostics_json};
 use crate::{
     catalog::{MAX_DISCOVERY_ROOT_ENTRIES, resolve_command_in_dirs},
     error::LspError,
     mux::default_sanitized_lsp_env,
     tool::LspExecutionMode,
-    types::{Diagnostic, DiagnosticSeverity, Position, Range},
-    uri::WorkspaceRoot,
+    types::{Diagnostic, DiagnosticSeverity},
+    uri::{ContainedUri, WorkspaceRoot},
 };
 
 /// Default timeout for a single CLI linter invocation (15 seconds).
@@ -186,6 +188,20 @@ impl CliLinterAdapter {
         }
     }
 
+    /// Lint in-memory `content` for `uri_or_path` inside `workspace` over stdin without relying
+    /// on on-disk bytes.
+    pub async fn lint_content(
+        &self,
+        workspace: &WorkspaceRoot,
+        uri_or_path: &str,
+        content: &str,
+    ) -> Result<CliLintOutcome, LspError> {
+        match self {
+            Self::Biome(adapter) => adapter.lint_content(workspace, uri_or_path, content).await,
+            Self::SwiftLint(adapter) => adapter.lint_content(workspace, uri_or_path, content).await,
+        }
+    }
+
     /// Format `content` for `uri_or_path` when supported (Biome supports formatting; `SwiftLint`
     /// returns `Ok(None)`).
     pub async fn format_content(
@@ -218,85 +234,50 @@ impl BiomeAdapter {
         Self { config }
     }
 
-    /// Run `biome lint --reporter=json` on `uri_or_path` inside `workspace`.
+    /// Run `biome lint --reporter=json -- <safe_path>` on `uri_or_path` inside `workspace`.
     pub async fn lint_file(
         &self,
         workspace: &WorkspaceRoot,
         uri_or_path: &str,
     ) -> Result<CliLintOutcome, LspError> {
-        let contained = workspace.resolve_contained(uri_or_path)?;
-        let args = [
-            "lint".to_owned(),
-            "--reporter=json".to_owned(),
-            contained.relative_path.clone(),
-        ];
+        let contained = resolve_cli_file_target(workspace, uri_or_path)?;
+        let args = biome_lint_file_args(&contained.relative_path);
         let run = run_cli_subprocess(workspace, &self.config, &args, None).await?;
-        if run.timed_out {
-            return Ok(CliLintOutcome {
-                linter: CliLinterKind::Biome,
-                relative_path: contained.relative_path,
-                diagnostics: Vec::new(),
-                incomplete: true,
-                exit_code: None,
-                timed_out: true,
-            });
-        }
-        let stdout_text = String::from_utf8_lossy(&run.stdout);
-        if run.exit_code != Some(0) && stdout_text.trim().is_empty() {
-            return Ok(CliLintOutcome {
-                linter: CliLinterKind::Biome,
-                relative_path: contained.relative_path,
-                diagnostics: Vec::new(),
-                incomplete: true,
-                exit_code: run.exit_code,
-                timed_out: false,
-            });
-        }
-        match parse_biome_diagnostics_json(workspace, &contained.relative_path, &stdout_text) {
-            Ok((diagnostics, mut incomplete)) => {
-                if run.truncated {
-                    incomplete = true;
-                }
-                if run.exit_code != Some(0)
-                    && !diagnostics
-                        .iter()
-                        .any(|diag| diag.severity == Some(DiagnosticSeverity::Error))
-                {
-                    incomplete = true;
-                }
-                Ok(CliLintOutcome {
-                    linter: CliLinterKind::Biome,
-                    relative_path: contained.relative_path,
-                    diagnostics,
-                    incomplete,
-                    exit_code: run.exit_code,
-                    timed_out: false,
-                })
-            }
-            Err(_) => Ok(CliLintOutcome {
-                linter: CliLinterKind::Biome,
-                relative_path: contained.relative_path,
-                diagnostics: Vec::new(),
-                incomplete: true,
-                exit_code: run.exit_code,
-                timed_out: false,
-            }),
-        }
+        Ok(interpret_biome_lint_run(
+            workspace,
+            contained.relative_path,
+            &run,
+        ))
     }
 
-    /// Format `content` via `biome format --stdin-file-path <relative_path>` without mutating disk.
+    /// Lint in-memory `content` via `biome lint --reporter=json --stdin-file-path=<safe_path>`
+    /// without reading stale on-disk bytes.
+    pub async fn lint_content(
+        &self,
+        workspace: &WorkspaceRoot,
+        uri_or_path: &str,
+        content: &str,
+    ) -> Result<CliLintOutcome, LspError> {
+        let contained = resolve_cli_file_target(workspace, uri_or_path)?;
+        let args = biome_lint_content_args(&contained.relative_path);
+        let run =
+            run_cli_subprocess(workspace, &self.config, &args, Some(content.as_bytes())).await?;
+        Ok(interpret_biome_lint_run(
+            workspace,
+            contained.relative_path,
+            &run,
+        ))
+    }
+
+    /// Format `content` via `biome format --stdin-file-path=<safe_path>` without mutating disk.
     pub async fn format_content(
         &self,
         workspace: &WorkspaceRoot,
         uri_or_path: &str,
         content: &str,
     ) -> Result<String, LspError> {
-        let contained = workspace.resolve_contained(uri_or_path)?;
-        let args = [
-            "format".to_owned(),
-            "--stdin-file-path".to_owned(),
-            contained.relative_path,
-        ];
+        let contained = resolve_cli_file_target(workspace, uri_or_path)?;
+        let args = biome_format_content_args(&contained.relative_path);
         let run =
             run_cli_subprocess(workspace, &self.config, &args, Some(content.as_bytes())).await?;
         if run.timed_out {
@@ -342,72 +323,218 @@ impl SwiftLintAdapter {
         Self { config }
     }
 
-    /// Run `swiftlint lint --quiet --reporter json` on `uri_or_path` inside `workspace`.
+    /// Run `swiftlint lint --quiet --reporter json -- <safe_path>` on `uri_or_path` inside
+    /// `workspace`.
     pub async fn lint_file(
         &self,
         workspace: &WorkspaceRoot,
         uri_or_path: &str,
     ) -> Result<CliLintOutcome, LspError> {
-        let contained = workspace.resolve_contained(uri_or_path)?;
-        let args = [
-            "lint".to_owned(),
-            "--quiet".to_owned(),
-            "--reporter".to_owned(),
-            "json".to_owned(),
-            contained.relative_path.clone(),
-        ];
+        let contained = resolve_cli_file_target(workspace, uri_or_path)?;
+        let args = swiftlint_lint_file_args(&contained.relative_path);
         let run = run_cli_subprocess(workspace, &self.config, &args, None).await?;
-        if run.timed_out {
-            return Ok(CliLintOutcome {
-                linter: CliLinterKind::SwiftLint,
-                relative_path: contained.relative_path,
-                diagnostics: Vec::new(),
-                incomplete: true,
-                exit_code: None,
-                timed_out: true,
-            });
-        }
-        let stdout_text = String::from_utf8_lossy(&run.stdout);
-        if stdout_text.trim().is_empty() {
-            return Ok(CliLintOutcome {
-                linter: CliLinterKind::SwiftLint,
-                relative_path: contained.relative_path,
-                diagnostics: Vec::new(),
-                incomplete: true,
-                exit_code: run.exit_code,
-                timed_out: false,
-            });
-        }
-        match parse_swiftlint_diagnostics_json(&stdout_text) {
-            Ok((diagnostics, mut incomplete)) => {
-                if run.truncated {
-                    incomplete = true;
-                }
-                if run.exit_code != Some(0)
-                    && !diagnostics
-                        .iter()
-                        .any(|diag| diag.severity == Some(DiagnosticSeverity::Error))
-                {
-                    incomplete = true;
-                }
-                Ok(CliLintOutcome {
-                    linter: CliLinterKind::SwiftLint,
-                    relative_path: contained.relative_path,
-                    diagnostics,
-                    incomplete,
-                    exit_code: run.exit_code,
-                    timed_out: false,
-                })
+        Ok(interpret_swiftlint_lint_run(contained.relative_path, &run))
+    }
+
+    /// Lint in-memory `content` via `swiftlint lint --use-stdin --quiet --reporter json` without
+    /// reading stale on-disk bytes.
+    pub async fn lint_content(
+        &self,
+        workspace: &WorkspaceRoot,
+        uri_or_path: &str,
+        content: &str,
+    ) -> Result<CliLintOutcome, LspError> {
+        let contained = resolve_cli_file_target(workspace, uri_or_path)?;
+        let args = swiftlint_lint_content_args();
+        let run =
+            run_cli_subprocess(workspace, &self.config, &args, Some(content.as_bytes())).await?;
+        Ok(interpret_swiftlint_lint_run(contained.relative_path, &run))
+    }
+}
+
+fn resolve_cli_file_target(
+    workspace: &WorkspaceRoot,
+    uri_or_path: &str,
+) -> Result<ContainedUri, LspError> {
+    let contained = workspace.resolve_contained(uri_or_path)?;
+    if contained.relative_path.is_empty() {
+        return Err(LspError::InvalidArgument(
+            "CLI linter target must be a file inside the workspace".to_owned(),
+        ));
+    }
+    Ok(contained)
+}
+
+/// Prevent filenames starting with `-` (e.g. `--write.ts` or `--fix.swift`) from being parsed
+/// as CLI options by prefixing `./`.
+fn safe_cli_relative_path(relative_path: &str) -> String {
+    if relative_path.starts_with('-') {
+        format!("./{relative_path}")
+    } else {
+        relative_path.to_owned()
+    }
+}
+
+fn biome_lint_file_args(relative_path: &str) -> [String; 4] {
+    [
+        "lint".to_owned(),
+        "--reporter=json".to_owned(),
+        "--".to_owned(),
+        safe_cli_relative_path(relative_path),
+    ]
+}
+
+fn biome_lint_content_args(relative_path: &str) -> [String; 3] {
+    [
+        "lint".to_owned(),
+        "--reporter=json".to_owned(),
+        format!(
+            "--stdin-file-path={}",
+            safe_cli_relative_path(relative_path)
+        ),
+    ]
+}
+
+fn biome_format_content_args(relative_path: &str) -> [String; 2] {
+    [
+        "format".to_owned(),
+        format!(
+            "--stdin-file-path={}",
+            safe_cli_relative_path(relative_path)
+        ),
+    ]
+}
+
+fn swiftlint_lint_file_args(relative_path: &str) -> [String; 6] {
+    [
+        "lint".to_owned(),
+        "--quiet".to_owned(),
+        "--reporter".to_owned(),
+        "json".to_owned(),
+        "--".to_owned(),
+        safe_cli_relative_path(relative_path),
+    ]
+}
+
+fn swiftlint_lint_content_args() -> [String; 5] {
+    [
+        "lint".to_owned(),
+        "--use-stdin".to_owned(),
+        "--quiet".to_owned(),
+        "--reporter".to_owned(),
+        "json".to_owned(),
+    ]
+}
+
+fn interpret_biome_lint_run(
+    workspace: &WorkspaceRoot,
+    relative_path: String,
+    run: &CliRunResult,
+) -> CliLintOutcome {
+    if run.timed_out {
+        return CliLintOutcome {
+            linter: CliLinterKind::Biome,
+            relative_path,
+            diagnostics: Vec::new(),
+            incomplete: true,
+            exit_code: None,
+            timed_out: true,
+        };
+    }
+    let stdout_text = String::from_utf8_lossy(&run.stdout);
+    if run.exit_code != Some(0) && stdout_text.trim().is_empty() {
+        return CliLintOutcome {
+            linter: CliLinterKind::Biome,
+            relative_path,
+            diagnostics: Vec::new(),
+            incomplete: true,
+            exit_code: run.exit_code,
+            timed_out: false,
+        };
+    }
+    match parse_biome_diagnostics_json(workspace, &relative_path, &stdout_text) {
+        Ok((diagnostics, mut incomplete)) => {
+            if run.truncated {
+                incomplete = true;
             }
-            Err(_) => Ok(CliLintOutcome {
-                linter: CliLinterKind::SwiftLint,
-                relative_path: contained.relative_path,
-                diagnostics: Vec::new(),
-                incomplete: true,
+            if run.exit_code != Some(0)
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag.severity == Some(DiagnosticSeverity::Error))
+            {
+                incomplete = true;
+            }
+            CliLintOutcome {
+                linter: CliLinterKind::Biome,
+                relative_path,
+                diagnostics,
+                incomplete,
                 exit_code: run.exit_code,
                 timed_out: false,
-            }),
+            }
         }
+        Err(_) => CliLintOutcome {
+            linter: CliLinterKind::Biome,
+            relative_path,
+            diagnostics: Vec::new(),
+            incomplete: true,
+            exit_code: run.exit_code,
+            timed_out: false,
+        },
+    }
+}
+
+fn interpret_swiftlint_lint_run(relative_path: String, run: &CliRunResult) -> CliLintOutcome {
+    if run.timed_out {
+        return CliLintOutcome {
+            linter: CliLinterKind::SwiftLint,
+            relative_path,
+            diagnostics: Vec::new(),
+            incomplete: true,
+            exit_code: None,
+            timed_out: true,
+        };
+    }
+    let stdout_text = String::from_utf8_lossy(&run.stdout);
+    if stdout_text.trim().is_empty() {
+        return CliLintOutcome {
+            linter: CliLinterKind::SwiftLint,
+            relative_path,
+            diagnostics: Vec::new(),
+            incomplete: true,
+            exit_code: run.exit_code,
+            timed_out: false,
+        };
+    }
+    match parse_swiftlint_diagnostics_json(&stdout_text) {
+        Ok((diagnostics, mut incomplete)) => {
+            if run.truncated {
+                incomplete = true;
+            }
+            if run.exit_code != Some(0)
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag.severity == Some(DiagnosticSeverity::Error))
+            {
+                incomplete = true;
+            }
+            CliLintOutcome {
+                linter: CliLinterKind::SwiftLint,
+                relative_path,
+                diagnostics,
+                incomplete,
+                exit_code: run.exit_code,
+                timed_out: false,
+            }
+        }
+        Err(_) => CliLintOutcome {
+            linter: CliLinterKind::SwiftLint,
+            relative_path,
+            diagnostics: Vec::new(),
+            incomplete: true,
+            exit_code: run.exit_code,
+            timed_out: false,
+        },
     }
 }
 
@@ -444,200 +571,6 @@ pub fn detect_workspace_cli_linters(workspace_dir: &Path) -> Result<Vec<CliLinte
         }
     }
     Ok(found)
-}
-
-#[derive(Debug, Deserialize)]
-struct BiomeReport {
-    diagnostics: Option<Vec<BiomeDiagnosticItem>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BiomeDiagnosticItem {
-    #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
-    severity: Option<String>,
-    #[serde(default)]
-    message: Option<Value>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    location: Option<BiomeLocation>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BiomeLocation {
-    #[serde(default)]
-    path: Option<Value>,
-    #[serde(default)]
-    start: Option<BiomePos>,
-    #[serde(default)]
-    end: Option<BiomePos>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BiomePos {
-    line: u32,
-    column: u32,
-}
-
-/// Parse Biome `--reporter=json` stdout into LSP [`Diagnostic`]s for `target_relative_path`.
-///
-/// Returns `(diagnostics, incomplete)` where `incomplete` is `true` when the JSON schema is
-/// partial, diagnostics were skipped, or the cap was reached (faithful to `biome-client.ts`).
-pub fn parse_biome_diagnostics_json(
-    workspace: &WorkspaceRoot,
-    target_relative_path: &str,
-    json_output: &str,
-) -> Result<(Vec<Diagnostic>, bool), LspError> {
-    let target = workspace.resolve_contained(target_relative_path)?;
-    let report: BiomeReport = serde_json::from_str(json_output).map_err(|error| {
-        LspError::Protocol(format!("failed parsing Biome JSON diagnostics: {error}"))
-    })?;
-    let Some(items) = report.diagnostics else {
-        return Ok((Vec::new(), true));
-    };
-
-    let mut diagnostics = Vec::new();
-    let mut incomplete = false;
-    for item in items {
-        let Some(location) = item.location else {
-            incomplete = true;
-            continue;
-        };
-        let Some(raw_path) = extract_biome_path(location.path.as_ref()) else {
-            incomplete = true;
-            continue;
-        };
-        let Ok(contained) = workspace.resolve_contained(raw_path) else {
-            incomplete = true;
-            continue;
-        };
-        if contained.relative_path != target.relative_path {
-            incomplete = true;
-            continue;
-        }
-        if diagnostics.len() >= MAX_CLI_LINTER_DIAGNOSTICS {
-            incomplete = true;
-            break;
-        }
-
-        let start = location.start.as_ref().map_or(
-            Position {
-                line: 0,
-                character: 0,
-            },
-            |pos| Position {
-                line: pos.line.saturating_sub(1),
-                character: pos.column.saturating_sub(1),
-            },
-        );
-        let end = location.end.as_ref().map_or(start, |pos| Position {
-            line: pos.line.saturating_sub(1),
-            character: pos.column.saturating_sub(1),
-        });
-        let severity = match item
-            .severity
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("error" | "fatal") => DiagnosticSeverity::Error,
-            Some("info" | "information") => DiagnosticSeverity::Information,
-            Some("hint") => DiagnosticSeverity::Hint,
-            _ => DiagnosticSeverity::Warning,
-        };
-        let message = extract_biome_message(item.message.as_ref(), item.description.as_deref());
-        diagnostics.push(Diagnostic {
-            range: Range { start, end },
-            severity: Some(severity),
-            code: item.category.map(|cat| json!(cat)),
-            source: Some("biome".to_owned()),
-            message,
-        });
-    }
-
-    Ok((diagnostics, incomplete))
-}
-
-fn extract_biome_path(path_value: Option<&Value>) -> Option<&str> {
-    let val = path_value?;
-    if let Some(text) = val.as_str() {
-        return Some(text);
-    }
-    val.get("file").and_then(Value::as_str)
-}
-
-fn extract_biome_message(message: Option<&Value>, description: Option<&str>) -> String {
-    if let Some(val) = message {
-        if let Some(text) = val.as_str() {
-            if !text.is_empty() {
-                return text.to_owned();
-            }
-        }
-        if let Some(arr) = val.as_array() {
-            let joined: String = arr
-                .iter()
-                .filter_map(|node| node.get("content").and_then(Value::as_str))
-                .collect();
-            if !joined.is_empty() {
-                return joined;
-            }
-        }
-    }
-    description.unwrap_or("Biome diagnostic").to_owned()
-}
-
-#[derive(Debug, Deserialize)]
-struct SwiftLintViolation {
-    line: u32,
-    #[serde(default)]
-    character: Option<u32>,
-    reason: String,
-    rule_id: String,
-    severity: String,
-}
-
-/// Parse `swiftlint lint --quiet --reporter json` stdout into LSP [`Diagnostic`]s.
-///
-/// Returns `(diagnostics, incomplete)`.
-pub fn parse_swiftlint_diagnostics_json(
-    json_output: &str,
-) -> Result<(Vec<Diagnostic>, bool), LspError> {
-    let violations: Vec<SwiftLintViolation> =
-        serde_json::from_str(json_output).map_err(|error| {
-            LspError::Protocol(format!(
-                "failed parsing SwiftLint JSON diagnostics: {error}"
-            ))
-        })?;
-    let mut diagnostics = Vec::with_capacity(violations.len().min(MAX_CLI_LINTER_DIAGNOSTICS));
-    let mut incomplete = false;
-    for violation in violations {
-        if diagnostics.len() >= MAX_CLI_LINTER_DIAGNOSTICS {
-            incomplete = true;
-            break;
-        }
-        let pos = Position {
-            line: violation.line.saturating_sub(1),
-            character: violation.character.unwrap_or(1).saturating_sub(1),
-        };
-        let severity = if violation.severity.eq_ignore_ascii_case("error") {
-            DiagnosticSeverity::Error
-        } else {
-            DiagnosticSeverity::Warning
-        };
-        diagnostics.push(Diagnostic {
-            range: Range {
-                start: pos,
-                end: pos,
-            },
-            severity: Some(severity),
-            code: Some(json!(violation.rule_id)),
-            source: Some("swiftlint".to_owned()),
-            message: violation.reason,
-        });
-    }
-    Ok((diagnostics, incomplete))
 }
 
 struct CliRunResult {
@@ -871,5 +804,59 @@ mod tests {
         let resolved = resolve_cli_program(Path::new(ambient_cmd), &no_path_env)
             .expect("falls back to ambient PATH only when allowed_env omits PATH");
         assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn cli_linter_arguments_neutralize_leading_dash_filenames() {
+        assert_eq!(
+            biome_lint_file_args("--write.ts"),
+            ["lint", "--reporter=json", "--", "./--write.ts"]
+        );
+        assert_eq!(
+            biome_lint_file_args("--config-path=custom.ts"),
+            ["lint", "--reporter=json", "--", "./--config-path=custom.ts"]
+        );
+        assert_eq!(
+            biome_lint_file_args("src/index.ts"),
+            ["lint", "--reporter=json", "--", "src/index.ts"]
+        );
+        assert_eq!(
+            biome_lint_content_args("--write.ts"),
+            ["lint", "--reporter=json", "--stdin-file-path=./--write.ts"]
+        );
+        assert_eq!(
+            biome_format_content_args("--write.ts"),
+            ["format", "--stdin-file-path=./--write.ts"]
+        );
+        assert_eq!(
+            biome_format_content_args("src/index.ts"),
+            ["format", "--stdin-file-path=src/index.ts"]
+        );
+        assert_eq!(
+            swiftlint_lint_file_args("--fix.swift"),
+            [
+                "lint",
+                "--quiet",
+                "--reporter",
+                "json",
+                "--",
+                "./--fix.swift"
+            ]
+        );
+        assert_eq!(
+            swiftlint_lint_file_args("src/App.swift"),
+            [
+                "lint",
+                "--quiet",
+                "--reporter",
+                "json",
+                "--",
+                "src/App.swift"
+            ]
+        );
+        assert_eq!(
+            swiftlint_lint_content_args(),
+            ["lint", "--use-stdin", "--quiet", "--reporter", "json"]
+        );
     }
 }

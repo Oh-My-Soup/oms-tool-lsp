@@ -9,8 +9,9 @@
 //! - Every resolved path must be lexically contained beneath the normalized `workspace_root`,
 //!   and if `workspace_root` exists on disk, the deepest existing ancestor is canonicalized
 //!   to prevent symlink escape outside the authorized workspace.
-//! - `WorkspaceEditProposal` targets additionally forbid `.git` repository metadata components
-//!   so a malicious LSP server cannot propose edits to `.git/config` or `.git/hooks/*`.
+//! - `WorkspaceEditProposal` targets additionally forbid reserved `.git`, `.oms`, and `.oms-*`
+//!   metadata components so a malicious LSP server cannot propose edits to `.git/config`,
+//!   `.git/hooks/*`, `.oms/config.toml`, or `.oms-*` metadata files.
 
 #[cfg(unix)]
 mod unix;
@@ -20,7 +21,7 @@ mod windows;
 use std::path::{Component, Path, PathBuf};
 
 use oms_platform_fs_safe::{
-    WorkspaceBoundary, WorkspacePathError, check_path_text, names::is_git_dir_name,
+    WorkspaceBoundary, WorkspacePathError, check_path_text, is_reserved_metadata_component,
     normalize_without_parent,
 };
 use oms_platform_user::canonicalize;
@@ -101,9 +102,10 @@ impl WorkspaceRoot {
     /// Strictly validate a server-supplied target URI inside a `WorkspaceEdit`.
     ///
     /// Requires an explicit `file://` URI contained within `workspace_root`, forbids `..`,
-    /// forbids editing the workspace root directory itself, and forbids `.git` metadata paths
-    /// (such as `.git/config` or `.git/hooks/*`) on BOTH lexical and canonicalized paths so
-    /// intra-workspace symlinks cannot target `.git` metadata.
+    /// forbids editing the workspace root directory itself, and forbids reserved `.git`, `.oms`,
+    /// and `.oms-*` metadata paths (such as `.git/config`, `.git/hooks/*`, `.oms/config.toml`,
+    /// or `.oms-meta.json`) on BOTH lexical and canonicalized paths so intra-workspace symlinks
+    /// cannot target protected metadata.
     pub fn validate_edit_target_uri(&self, raw_uri: &str) -> Result<ContainedUri, LspError> {
         let trimmed = raw_uri.trim();
         if !trimmed.starts_with("file://") {
@@ -118,7 +120,7 @@ impl WorkspaceRoot {
                 "WorkspaceEdit target cannot be the workspace root directory itself".to_owned(),
             ));
         }
-        check_no_git_segment(&contained.relative_path, raw_uri)?;
+        check_no_reserved_metadata_segment(&contained.relative_path, raw_uri)?;
 
         if let Some(canon_root) = self.boundary.canonical_root() {
             let canon_full =
@@ -140,7 +142,7 @@ impl WorkspaceRoot {
                     "WorkspaceEdit target canonicalizes to workspace root directory".to_owned(),
                 ));
             }
-            check_no_git_segment(&canon_rel_slash, raw_uri)?;
+            check_no_reserved_metadata_segment(&canon_rel_slash, raw_uri)?;
         }
 
         Ok(contained)
@@ -271,12 +273,20 @@ fn path_error(error: WorkspacePathError, target: &str) -> LspError {
     }
 }
 
-fn check_no_git_segment(relative_slash: &str, raw_uri: &str) -> Result<(), LspError> {
+pub(crate) fn check_no_reserved_metadata_segment(
+    relative_slash: &str,
+    raw_uri: &str,
+) -> Result<(), LspError> {
     for segment in relative_slash.split('/') {
-        if is_git_dir_name(segment) {
+        let stripped = segment
+            .split(':')
+            .next()
+            .unwrap_or(segment)
+            .trim_end_matches(['.', ' ']);
+        if is_reserved_metadata_component(segment) || is_reserved_metadata_component(stripped) {
             return Err(LspError::ProtectedWorkspacePath {
                 target: raw_uri.to_owned(),
-                reason: "WorkspaceEdit proposals targeting `.git` metadata are forbidden"
+                reason: "WorkspaceEdit proposals targeting reserved `.git`/`.oms` metadata are forbidden"
                     .to_owned(),
             });
         }

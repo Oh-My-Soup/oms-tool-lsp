@@ -49,7 +49,7 @@ use crate::{
         validate_raw_request_params,
     },
     types::{LspReloadResult, ReconcileSummary},
-    uri::{WorkspaceRoot, infer_language_id},
+    uri::{WorkspaceRoot, check_no_reserved_metadata_segment, infer_language_id},
 };
 
 /// Canonical tool identifier advertised by [`LspTool`].
@@ -741,8 +741,10 @@ impl Tool for LspTool {
                 LspError::InvalidArgument("the workspace directory is not valid".to_owned())
             })?;
             let source_rel = root.relative_without_io(source)?;
+            check_no_reserved_metadata_segment(&source_rel, source)?;
             let dest = input.rename_file_destination(&source_rel)?;
-            root.relative_without_io(&dest)?;
+            let dest_rel = root.relative_without_io(&dest)?;
+            check_no_reserved_metadata_segment(&dest_rel, &dest)?;
         }
         let server_index = self.select_server(&input)?;
         let forces_restart = input.op == LspOp::Reload && input.restart == Some(true);
