@@ -137,9 +137,7 @@ pub fn capability_set_from_specs(
             } => {
                 if authorizes_lsp_program_handle(allowed_program_handles) {
                     flags.process_spawn = true;
-                    if *allow_network {
-                        flags.network_connect = true;
-                    }
+                    flags.network_connect |= *allow_network;
                     has_any_resource = true;
                 }
             }
