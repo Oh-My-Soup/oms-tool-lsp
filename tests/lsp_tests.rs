@@ -16,9 +16,10 @@ use oms_confinement::{
 };
 use oms_contracts::{
     AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
-    FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode,
-    PublisherId, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass, ToolInvocation,
-    TrustClass, TurnId,
+    FsConstraints, HOST_FILESYSTEM_HANDLE, LogicalCallId, ModuleId, ModuleManifest,
+    ModuleTransport, MountMode, NetworkProtocol, PublisherId, RedirectPolicy, RelativeResourcePath,
+    ResourceHandleId, SchedulingClass, SessionId, SpeculationClass, ToolInvocation, TrustClass,
+    TurnId, wide_authority_notice,
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{
@@ -78,6 +79,33 @@ fn full_parent_lsp_caps(scope: ResourceScope) -> CapabilitySet {
         resource_scope: scope,
         secret_scope: ResourceScope::Empty,
     }
+}
+
+fn full_unconfined_lsp_grants() -> Vec<CapabilitySpec> {
+    let workspace_handle = ResourceHandleId::new("workspace-root").unwrap();
+    let host_handle = ResourceHandleId::new(HOST_FILESYSTEM_HANDLE).unwrap();
+    let lsp_handle = ResourceHandleId::new("lsp-server").unwrap();
+    let fs_read = CapabilitySpec::FsRead {
+        root_handle: workspace_handle,
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![lsp_handle],
+            allow_network: true,
+        },
+        fs_read.clone(),
+        CapabilitySpec::Delegate {
+            max_depth: 1,
+            delegatable: vec![fs_read],
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: host_handle,
+            subpath: None,
+            max_write_bytes: None,
+        },
+    ]
 }
 
 async fn wait_until_pid_gone(pid: u32) -> bool {
@@ -849,6 +877,8 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
     .expect("RpcToolClient handshake");
 
     assert_eq!(client.peer_info().module_id, MODULE_ID);
+    let tools = client.list_tools().await.expect("list_tools");
+    let start_grants = tools[0].required_capabilities.clone();
 
     // 1. did_open over Protobuf RPC
     let open_out = client
@@ -860,7 +890,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_tool_invocation_roundtrip() {
                 "language_id": "rust",
                 "text": "pub fn compute_answer() -> i32 {\n    // TODO: check\n    42\n}\n"
             }),
-            Vec::new(),
+            start_grants,
         ))
         .await
         .expect("RPC did_open");
@@ -1052,10 +1082,10 @@ async fn require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
     );
     let root_handle = ResourceHandleId::new("workspace-root").unwrap();
     let lsp_handle = ResourceHandleId::new("lsp-server").unwrap();
-    let no_delegate_grants = vec![
+    let mut no_delegate_grants = vec![
         CapabilitySpec::ProcessSpawn {
             allowed_program_handles: vec![lsp_handle.clone()],
-            allow_network: false,
+            allow_network: SERVER_MODE == LspExecutionMode::CleanEnvProcess,
         },
         CapabilitySpec::FsRead {
             root_handle: root_handle.clone(),
@@ -1063,6 +1093,13 @@ async fn require_explicit_delegate_grant_and_filter_workspace_symbols_uris() {
             constraints: FsConstraints::default(),
         },
     ];
+    if SERVER_MODE == LspExecutionMode::CleanEnvProcess {
+        no_delegate_grants.push(CapabilitySpec::FsWrite {
+            root_handle: ResourceHandleId::new(HOST_FILESYSTEM_HANDLE).unwrap(),
+            subpath: None,
+            max_write_bytes: None,
+        });
+    }
 
     let err = tool
         .execute(
@@ -1190,13 +1227,14 @@ async fn server_can_write_file(mode: Option<LspExecutionMode>) -> bool {
     if let Some(mode) = mode {
         config = config.with_execution_mode(mode);
     }
-    LspTool::new(config)
-        .execute(
-            make_invocation(1, serde_json::json!({ "op": "initialize" }), Vec::new()),
-            make_ctx(1),
-        )
+    let tool = LspTool::new(config);
+    let err = call_with_own_capabilities(&tool, serde_json::json!({ "op": "initialize" }))
         .await
         .expect_err("the server exits without answering");
+    assert!(
+        !matches!(err, SdkError::CapabilityDenied(_)),
+        "authorized server start must reach spawn, got {err:?}"
+    );
     marker.exists()
 }
 
@@ -1236,9 +1274,9 @@ fn named_subpaths(capabilities: &[CapabilitySpec]) -> Vec<&str> {
     capabilities
         .iter()
         .filter_map(|capability| match capability {
-            CapabilitySpec::FsRead { subpath, .. } => subpath
-                .as_ref()
-                .map(oms_contracts::RelativeResourcePath::as_str),
+            CapabilitySpec::FsRead { subpath, .. } => {
+                subpath.as_ref().map(RelativeResourcePath::as_str)
+            }
             _ => None,
         })
         .collect()
@@ -1333,7 +1371,7 @@ async fn each_language_gets_its_own_server() {
     assert!(capabilities.iter().any(|capability| matches!(
         capability,
         CapabilitySpec::FsWrite { root_handle, .. }
-            if root_handle.as_str() == oms_contracts::HOST_FILESYSTEM_HANDLE
+            if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
     )));
     call_with_own_capabilities(&tool, open("b.ex"))
         .await
@@ -1368,10 +1406,9 @@ async fn revoking_a_session_kills_its_server_in_both_modes() {
                 .with_execution_mode(mode),
         );
         let run = |call_id: u64, op: &str| {
-            tool.execute(
-                make_invocation(call_id, serde_json::json!({ "op": op }), Vec::new()),
-                make_ctx(call_id),
-            )
+            let args = serde_json::json!({ "op": op });
+            let grants = tool.invocation_capabilities(&args).expect("capabilities");
+            tool.execute(make_invocation(call_id, args, grants), make_ctx(call_id))
         };
         run(1, "initialize").await.expect("initialize");
 
@@ -1500,7 +1537,7 @@ async fn ending_servers_does_not_wait_for_answers_that_cannot_come() {
     );
     let start_server = async |session: SessionId| {
         let args = serde_json::json!({ "op": "initialize" });
-        let mut invocation = make_invocation(1, args, Vec::new());
+        let mut invocation = make_invocation(1, args, full_unconfined_lsp_grants());
         invocation.session_id = session;
         tool.execute(invocation, make_ctx(1))
             .await
@@ -1585,5 +1622,826 @@ async fn a_file_that_the_server_has_not_checked_is_not_called_clean() {
     while diagnostics("a.rs").await != "No diagnostics." {
         assert!(Instant::now() < deadline, "the report did not come");
     }
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unconfined_server_declares_host_filesystem_and_network_in_descriptor() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Confined default stays scoped to the workspace without network or host-filesystem write.
+    let confined = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>()),
+    );
+    let confined_caps = confined.descriptor().required_capabilities;
+    assert_eq!(wide_authority_notice(&confined_caps), None);
+    assert!(confined_caps.iter().any(|capability| matches!(
+        capability,
+        CapabilitySpec::ProcessSpawn {
+            allow_network: false,
+            ..
+        }
+    )));
+    assert!(!confined_caps.iter().any(|capability| matches!(
+        capability,
+        CapabilitySpec::FsWrite { root_handle, .. }
+            if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+    )));
+
+    // 2. Unconfined via `with_server_command` + `CleanEnvProcess`, via `CleanEnvProcess` alone,
+    //    or via a mixed language-server table MUST declare `allow_network: true` and
+    //    `FsWrite(host-filesystem)` so `ConfinedRpc` surfaces the `NO SANDBOX` notice.
+    let unconfined_configs = [
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess),
+        LspToolConfig::new(tmp.path()).with_execution_mode(LspExecutionMode::CleanEnvProcess),
+        LspToolConfig::new(tmp.path())
+            .with_language_server(LanguageServer {
+                program: mock_lsp_server_bin(),
+                args: Vec::new(),
+                languages: vec!["python".to_owned()],
+                execution_mode: LspExecutionMode::OsConfined,
+                env: None,
+            })
+            .with_language_server(LanguageServer {
+                program: mock_lsp_server_bin(),
+                args: Vec::new(),
+                languages: vec!["rust".to_owned()],
+                execution_mode: LspExecutionMode::CleanEnvProcess,
+                env: None,
+            }),
+    ];
+    for config in unconfined_configs {
+        let caps = LspTool::new(config).descriptor().required_capabilities;
+        assert_eq!(wide_authority_notice(&caps), Some("NO SANDBOX"));
+        assert!(caps.iter().any(|capability| matches!(
+            capability,
+            CapabilitySpec::ProcessSpawn {
+                allow_network: true,
+                ..
+            }
+        )));
+        assert!(caps.iter().any(|capability| matches!(
+            capability,
+            CapabilitySpec::FsWrite {
+                root_handle,
+                subpath: None,
+                max_write_bytes: None,
+            } if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+        )));
+    }
+
+    // 3. All-confined language servers stay confined even if unused `execution_mode` is unconfined.
+    let only_confined_servers = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+            .with_language_server(LanguageServer {
+                program: mock_lsp_server_bin(),
+                args: Vec::new(),
+                languages: vec!["rust".to_owned()],
+                execution_mode: LspExecutionMode::OsConfined,
+                env: None,
+            }),
+    );
+    assert_eq!(
+        wide_authority_notice(&only_confined_servers.descriptor().required_capabilities),
+        None
+    );
+
+    // 4. Standalone `oms-tool-lsp --unconfined` advertises the unconfined descriptor over RPC.
+    let mut child = tokio::process::Command::new(lsp_rpc_server_bin())
+        .arg("--handshake")
+        .arg("--connection-epoch=7")
+        .arg("--workspace-dir")
+        .arg(tmp.path())
+        .arg("--server-bin")
+        .arg(mock_lsp_server_bin())
+        .arg("--unconfined")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn oms-tool-lsp --unconfined");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-lsp-unconfined-desc-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(7),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("unused in lsp test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RpcToolClient handshake");
+
+    let tools = client.list_tools().await.expect("list_tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        wide_authority_notice(&tools[0].required_capabilities),
+        Some("NO SANDBOX")
+    );
+    assert!(
+        tools[0]
+            .required_capabilities
+            .iter()
+            .any(|capability| matches!(
+                capability,
+                CapabilitySpec::ProcessSpawn {
+                    allow_network: true,
+                    ..
+                }
+            ))
+    );
+    assert!(tools[0].required_capabilities.iter().any(|capability| {
+        matches!(
+            capability,
+            CapabilitySpec::FsWrite {
+                root_handle,
+                subpath: None,
+                max_write_bytes: None,
+            } if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+        )
+    }));
+
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("oms-tool-lsp exits promptly")
+        .expect("wait child");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn unconfined_server_requires_host_filesystem_and_network_grants() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess),
+    );
+    let workspace_handle = ResourceHandleId::new("workspace-root").unwrap();
+    let host_handle = ResourceHandleId::new(HOST_FILESYSTEM_HANDLE).unwrap();
+    let lsp_handle = ResourceHandleId::new("lsp-server").unwrap();
+    let fs_read = CapabilitySpec::FsRead {
+        root_handle: workspace_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let delegate = CapabilitySpec::Delegate {
+        max_depth: 1,
+        delegatable: vec![fs_read.clone()],
+    };
+    let spawn_confined = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![lsp_handle.clone()],
+        allow_network: false,
+    };
+    let spawn_network = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![lsp_handle],
+        allow_network: true,
+    };
+    let host_write = CapabilitySpec::FsWrite {
+        root_handle: host_handle.clone(),
+        subpath: None,
+        max_write_bytes: None,
+    };
+
+    let denied_grant_sets = [
+        (
+            "confined grants without network or host fs write",
+            vec![spawn_confined.clone(), fs_read.clone(), delegate.clone()],
+        ),
+        (
+            "network spawn without host fs write",
+            vec![spawn_network.clone(), fs_read.clone(), delegate.clone()],
+        ),
+        (
+            "workspace write instead of host filesystem write",
+            vec![
+                spawn_network.clone(),
+                fs_read.clone(),
+                delegate.clone(),
+                CapabilitySpec::FsWrite {
+                    root_handle: workspace_handle,
+                    subpath: None,
+                    max_write_bytes: None,
+                },
+            ],
+        ),
+        (
+            "subpath-restricted host filesystem write",
+            vec![
+                spawn_network.clone(),
+                fs_read.clone(),
+                delegate.clone(),
+                CapabilitySpec::FsWrite {
+                    root_handle: host_handle.clone(),
+                    subpath: Some(RelativeResourcePath::parse("subdir").unwrap()),
+                    max_write_bytes: None,
+                },
+            ],
+        ),
+        (
+            "byte-limited host filesystem write",
+            vec![
+                spawn_network.clone(),
+                fs_read.clone(),
+                delegate.clone(),
+                CapabilitySpec::FsWrite {
+                    root_handle: host_handle,
+                    subpath: None,
+                    max_write_bytes: Some(1024),
+                },
+            ],
+        ),
+        (
+            "origin-scoped NetworkConnect instead of ProcessSpawn allow_network",
+            vec![
+                spawn_confined,
+                CapabilitySpec::NetworkConnect {
+                    origin: "https://example.com".to_owned(),
+                    protocol: NetworkProtocol::Https,
+                    redirect_policy: RedirectPolicy::DenyAll,
+                },
+                fs_read.clone(),
+                delegate.clone(),
+                host_write.clone(),
+            ],
+        ),
+    ];
+
+    for (idx, (label, grants)) in denied_grant_sets.into_iter().enumerate() {
+        let call_id = u64::try_from(idx).unwrap() + 1;
+        let err = tool
+            .execute(
+                make_invocation(call_id, serde_json::json!({ "op": "initialize" }), grants),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "{label}: expected CapabilityDenied, got {err:?}"
+        );
+    }
+
+    // Explicit `ProcessSpawn { allow_network: true }` + `FsWrite(host-filesystem)` + `FsRead`
+    // + `Delegate` permits starting the unconfined server.
+    let full_grants = vec![spawn_network, fs_read.clone(), delegate, host_write];
+    let init_out = tool
+        .execute(
+            make_invocation(100, serde_json::json!({ "op": "initialize" }), full_grants),
+            make_ctx(100),
+        )
+        .await
+        .expect("full unconfined grants must succeed");
+    assert!(!init_out.is_error);
+
+    // Follow-up queries to the already-running unconfined server only require `FsRead`.
+    let diag_out = tool
+        .execute(
+            make_invocation(
+                101,
+                serde_json::json!({ "op": "diagnostics", "file": "a.rs" }),
+                vec![fs_read],
+            ),
+            make_ctx(101),
+        )
+        .await
+        .expect("running unconfined server accepts read-only query grant");
+    assert!(!diag_out.is_error);
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unconfined_server_requires_fs_write_and_network_in_kernel_authority() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scope = ResourceScope::Single(404);
+    let make_caps = |fs_write: bool, network_connect: bool| {
+        let mut flags = CapFlags::empty();
+        flags.fs_read = true;
+        flags.fs_write = fs_write;
+        flags.process_spawn = true;
+        flags.network_connect = network_connect;
+        flags.delegate = true;
+        CapabilitySet {
+            flags,
+            resource_scope: scope,
+            secret_scope: ResourceScope::Empty,
+        }
+    };
+    let make_layers = |session: CapabilitySet| AuthorityLayers {
+        admin: CapabilitySet::unbounded(),
+        user: CapabilitySet::unbounded(),
+        module: CapabilitySet::unbounded(),
+        session,
+        parent: CapabilitySet::unbounded(),
+        invocation: CapabilitySet::unbounded(),
+    };
+
+    // 1. `authority_layers` denying either `fs_write` or `network_connect` must block spawn
+    //    even when the invocation carries full unconfined grants.
+    for (fs_write, network_connect) in [(false, false), (true, false), (false, true)] {
+        let tool = LspTool::new(
+            LspToolConfig::new(tmp.path())
+                .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+                .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+                .with_authority_layers(make_layers(make_caps(fs_write, network_connect)), scope),
+        );
+        let err = tool
+            .execute(
+                make_invocation(
+                    1,
+                    serde_json::json!({ "op": "initialize" }),
+                    full_unconfined_lsp_grants(),
+                ),
+                make_ctx(1),
+            )
+            .await
+            .expect_err("unconfined spawn must require fs_write and network_connect in layers");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "layers(fs_write={fs_write}, network={network_connect}): got {err:?}"
+        );
+    }
+
+    // 2. `authority_layers` granting both `fs_write` and `network_connect` allows spawn when
+    //    the invocation also carries explicit full unconfined grants.
+    let allowed_layers_tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+            .with_authority_layers(make_layers(make_caps(true, true)), scope),
+    );
+    let init_out = allowed_layers_tool
+        .execute(
+            make_invocation(
+                2,
+                serde_json::json!({ "op": "initialize" }),
+                full_unconfined_lsp_grants(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("layers with fs_write + network_connect allow unconfined spawn");
+    assert!(!init_out.is_error);
+    allowed_layers_tool.shutdown_all().await;
+
+    // 3. `parent_capabilities` denying either `fs_write` or `network_connect` must block spawn
+    //    even when the invocation carries full unconfined grants.
+    for (fs_write, network_connect) in [(false, false), (true, false), (false, true)] {
+        let tool = LspTool::new(
+            LspToolConfig::new(tmp.path())
+                .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+                .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+                .with_parent_capabilities(make_caps(fs_write, network_connect), scope),
+        );
+        let err = tool
+            .execute(
+                make_invocation(
+                    3,
+                    serde_json::json!({ "op": "initialize" }),
+                    full_unconfined_lsp_grants(),
+                ),
+                make_ctx(3),
+            )
+            .await
+            .expect_err("unconfined spawn must require fs_write and network_connect in parent");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "parent(fs_write={fs_write}, network={network_connect}): got {err:?}"
+        );
+    }
+
+    // 4. `parent_capabilities` granting both `fs_write` and `network_connect` allows spawn when
+    //    the invocation also carries explicit full unconfined grants.
+    let allowed_parent_tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+            .with_parent_capabilities(make_caps(true, true), scope),
+    );
+    let init_out = allowed_parent_tool
+        .execute(
+            make_invocation(
+                4,
+                serde_json::json!({ "op": "initialize" }),
+                full_unconfined_lsp_grants(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("parent with fs_write + network_connect allows unconfined spawn");
+    assert!(!init_out.is_error);
+    allowed_parent_tool.shutdown_all().await;
+
+    // 5. Mixed-mode tool with read-only layers rejects the unconfined server while still allowing
+    //    the confined server on platforms that support OS confinement.
+    let mixed = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_language_server(LanguageServer {
+                program: mock_lsp_server_bin(),
+                args: Vec::new(),
+                languages: vec!["python".to_owned()],
+                execution_mode: LspExecutionMode::OsConfined,
+                env: None,
+            })
+            .with_language_server(LanguageServer {
+                program: mock_lsp_server_bin(),
+                args: Vec::new(),
+                languages: vec!["rust".to_owned()],
+                execution_mode: LspExecutionMode::CleanEnvProcess,
+                env: None,
+            })
+            .with_authority_layers(make_layers(make_caps(false, false)), scope),
+    );
+    let denied_rust = mixed
+        .execute(
+            make_invocation(
+                5,
+                serde_json::json!({ "op": "did_open", "file": "a.rs", "text": "" }),
+                full_unconfined_lsp_grants(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("unconfined rust server must be denied under read-only layers");
+    assert!(matches!(denied_rust, SdkError::CapabilityDenied(_)));
+
+    #[cfg(unix)]
+    {
+        let allowed_python = mixed
+            .execute(
+                make_invocation(
+                    6,
+                    serde_json::json!({ "op": "did_open", "file": "a.py", "text": "" }),
+                    Vec::new(),
+                ),
+                make_ctx(6),
+            )
+            .await
+            .expect("confined python server still succeeds under read-only layers");
+        assert!(!allowed_python.is_error);
+    }
+    mixed.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unconfined_server_rejects_empty_invocation_grants_without_require_flag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scope = ResourceScope::Single(405);
+    let mut full_flags = CapFlags::empty();
+    full_flags.fs_read = true;
+    full_flags.fs_write = true;
+    full_flags.process_spawn = true;
+    full_flags.network_connect = true;
+    full_flags.delegate = true;
+    let full_caps = CapabilitySet {
+        flags: full_flags,
+        resource_scope: scope,
+        secret_scope: ResourceScope::Empty,
+    };
+    let full_layers = AuthorityLayers {
+        admin: CapabilitySet::unbounded(),
+        user: CapabilitySet::unbounded(),
+        module: CapabilitySet::unbounded(),
+        session: full_caps,
+        parent: CapabilitySet::unbounded(),
+        invocation: CapabilitySet::unbounded(),
+    };
+
+    // 1. Default `require_invocation_grants == false` with no layers/parent MUST reject empty
+    //    grants before spawning the unconfined process (never minting unconfined authority).
+    let default_cfg = LspToolConfig::new(tmp.path())
+        .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+        .with_execution_mode(LspExecutionMode::CleanEnvProcess);
+    assert!(!default_cfg.require_invocation_grants);
+    let default_tool = LspTool::new(default_cfg);
+    let err = default_tool
+        .execute(
+            make_invocation(1, serde_json::json!({ "op": "initialize" }), Vec::new()),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("unconfined spawn with empty invocation grants must fail closed");
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied for empty grants, got {err:?}"
+    );
+
+    // 2. Even on Unix with a command that would create a marker file if spawned, empty grants
+    //    must deny before spawning anything.
+    #[cfg(unix)]
+    {
+        let marker = tmp.path().join("must-not-be-created");
+        let marker_cfg = LspToolConfig::new(tmp.path())
+            .with_server_command(
+                "/bin/sh",
+                ["-c".to_owned(), format!("echo x > '{}'", marker.display())],
+            )
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess);
+        assert!(!marker_cfg.require_invocation_grants);
+        let marker_err = LspTool::new(marker_cfg)
+            .execute(
+                make_invocation(2, serde_json::json!({ "op": "initialize" }), Vec::new()),
+                make_ctx(2),
+            )
+            .await
+            .expect_err("empty grants must block unconfined spawn before process creation");
+        assert!(matches!(marker_err, SdkError::CapabilityDenied(_)));
+        assert!(!marker.exists(), "unconfined server must not have spawned");
+    }
+
+    // 3. Even when `authority_layers` or `parent_capabilities` allows unconfined authority,
+    //    empty invocation grants with `require_invocation_grants == false` MUST still fail closed.
+    let layers_cfg = LspToolConfig::new(tmp.path())
+        .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+        .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+        .with_authority_layers(full_layers, scope);
+    assert!(!layers_cfg.require_invocation_grants);
+    let layers_err = LspTool::new(layers_cfg)
+        .execute(
+            make_invocation(3, serde_json::json!({ "op": "initialize" }), Vec::new()),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("authority_layers must not bypass explicit unconfined invocation grants");
+    assert!(matches!(layers_err, SdkError::CapabilityDenied(_)));
+
+    let parent_cfg = LspToolConfig::new(tmp.path())
+        .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+        .with_execution_mode(LspExecutionMode::CleanEnvProcess)
+        .with_parent_capabilities(full_caps, scope);
+    assert!(!parent_cfg.require_invocation_grants);
+    let parent_err = LspTool::new(parent_cfg)
+        .execute(
+            make_invocation(4, serde_json::json!({ "op": "initialize" }), Vec::new()),
+            make_ctx(4),
+        )
+        .await
+        .expect_err("parent_capabilities must not bypass explicit unconfined invocation grants");
+    assert!(matches!(parent_err, SdkError::CapabilityDenied(_)));
+
+    // 4. Mixed-mode tool with `require_invocation_grants == false` rejects empty grants when
+    //    selecting the unconfined server while still permitting the confined server.
+    let mixed_cfg = LspToolConfig::new(tmp.path())
+        .with_language_server(LanguageServer {
+            program: mock_lsp_server_bin(),
+            args: Vec::new(),
+            languages: vec!["python".to_owned()],
+            execution_mode: LspExecutionMode::OsConfined,
+            env: None,
+        })
+        .with_language_server(LanguageServer {
+            program: mock_lsp_server_bin(),
+            args: Vec::new(),
+            languages: vec!["rust".to_owned()],
+            execution_mode: LspExecutionMode::CleanEnvProcess,
+            env: None,
+        });
+    assert!(!mixed_cfg.require_invocation_grants);
+    let mixed = LspTool::new(mixed_cfg);
+    let denied_rust = mixed
+        .execute(
+            make_invocation(
+                5,
+                serde_json::json!({ "op": "did_open", "file": "a.rs", "text": "" }),
+                Vec::new(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("unconfined rust server must reject empty invocation grants");
+    assert!(matches!(denied_rust, SdkError::CapabilityDenied(_)));
+    #[cfg(unix)]
+    {
+        let allowed_python = mixed
+            .execute(
+                make_invocation(
+                    6,
+                    serde_json::json!({ "op": "did_open", "file": "a.py", "text": "" }),
+                    Vec::new(),
+                ),
+                make_ctx(6),
+            )
+            .await
+            .expect("confined python server still allows empty grants when flag is false");
+        assert!(!allowed_python.is_error);
+    }
+    mixed.shutdown_all().await;
+
+    // 5. Standalone `oms-tool-lsp --unconfined` over Protobuf RPC rejects empty grants and
+    //    succeeds only when given the advertised `NO SANDBOX` capabilities.
+    let mut child = tokio::process::Command::new(lsp_rpc_server_bin())
+        .arg("--handshake")
+        .arg("--connection-epoch=8")
+        .arg("--workspace-dir")
+        .arg(tmp.path())
+        .arg("--server-bin")
+        .arg(mock_lsp_server_bin())
+        .arg("--unconfined")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn oms-tool-lsp --unconfined");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-lsp-unconfined-empty-grant-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(8),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("unused in lsp test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RpcToolClient handshake");
+
+    let rpc_denied = client
+        .invoke_tool(make_invocation(
+            7,
+            serde_json::json!({ "op": "initialize" }),
+            Vec::new(),
+        ))
+        .await
+        .expect_err("standalone --unconfined RPC must reject empty invocation grants");
+    assert!(matches!(rpc_denied, SdkError::CapabilityDenied(_)));
+
+    let tools = client.list_tools().await.expect("list_tools");
+    let rpc_allowed = client
+        .invoke_tool(make_invocation(
+            8,
+            serde_json::json!({ "op": "initialize" }),
+            tools[0].required_capabilities.clone(),
+        ))
+        .await
+        .expect("standalone --unconfined RPC succeeds with advertised capabilities");
+    assert!(!rpc_allowed.is_error);
+
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("oms-tool-lsp exits promptly")
+        .expect("wait child");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn unconfined_server_rejects_unrelated_process_spawn_handle_with_network() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::CleanEnvProcess),
+    );
+    let workspace_handle = ResourceHandleId::new("workspace-root").unwrap();
+    let host_handle = ResourceHandleId::new(HOST_FILESYSTEM_HANDLE).unwrap();
+    let lsp_handle = ResourceHandleId::new("lsp-server").unwrap();
+    let unrelated_handle = ResourceHandleId::new("other-program").unwrap();
+    let fs_read = CapabilitySpec::FsRead {
+        root_handle: workspace_handle,
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let delegate = CapabilitySpec::Delegate {
+        max_depth: 1,
+        delegatable: vec![fs_read.clone()],
+    };
+    let host_write = CapabilitySpec::FsWrite {
+        root_handle: host_handle,
+        subpath: None,
+        max_write_bytes: None,
+    };
+
+    let denied_grant_sets = [
+        (
+            "unrelated program handle with allow_network: true",
+            vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![unrelated_handle.clone()],
+                    allow_network: true,
+                },
+                fs_read.clone(),
+                delegate.clone(),
+                host_write.clone(),
+            ],
+        ),
+        (
+            "empty program handles with allow_network: true",
+            vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: Vec::new(),
+                    allow_network: true,
+                },
+                fs_read.clone(),
+                delegate.clone(),
+                host_write.clone(),
+            ],
+        ),
+        (
+            "confined lsp-server plus unrelated allow_network: true handle",
+            vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![lsp_handle.clone()],
+                    allow_network: false,
+                },
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![unrelated_handle.clone()],
+                    allow_network: true,
+                },
+                fs_read.clone(),
+                delegate.clone(),
+                host_write.clone(),
+            ],
+        ),
+    ];
+
+    for (idx, (label, grants)) in denied_grant_sets.into_iter().enumerate() {
+        let call_id = u64::try_from(idx).unwrap() + 1;
+        let err = tool
+            .execute(
+                make_invocation(call_id, serde_json::json!({ "op": "initialize" }), grants),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "{label}: expected CapabilityDenied, got {err:?}"
+        );
+    }
+
+    // Confined mode must also reject an unrelated ProcessSpawn program handle.
+    let confined_tool = LspTool::new(
+        LspToolConfig::new(tmp.path())
+            .with_server_command(mock_lsp_server_bin(), std::iter::empty::<String>())
+            .with_execution_mode(LspExecutionMode::OsConfined),
+    );
+    let confined_err = confined_tool
+        .execute(
+            make_invocation(
+                10,
+                serde_json::json!({ "op": "initialize" }),
+                vec![
+                    CapabilitySpec::ProcessSpawn {
+                        allowed_program_handles: vec![unrelated_handle.clone()],
+                        allow_network: false,
+                    },
+                    fs_read.clone(),
+                    delegate.clone(),
+                ],
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect_err("confined LSP server must reject unrelated ProcessSpawn handle");
+    assert!(
+        matches!(&confined_err, SdkError::CapabilityDenied(reason) if reason.contains("lsp-server")),
+        "expected lsp-server handle denial, got {confined_err:?}"
+    );
+
+    // Including `lsp-server` alongside another handle with `allow_network: true` succeeds.
+    let allowed = tool
+        .execute(
+            make_invocation(
+                20,
+                serde_json::json!({ "op": "initialize" }),
+                vec![
+                    CapabilitySpec::ProcessSpawn {
+                        allowed_program_handles: vec![unrelated_handle, lsp_handle],
+                        allow_network: true,
+                    },
+                    fs_read,
+                    delegate,
+                    host_write,
+                ],
+            ),
+            make_ctx(20),
+        )
+        .await
+        .expect("ProcessSpawn containing lsp-server with allow_network: true must succeed");
+    assert!(!allowed.is_error);
     tool.shutdown_all().await;
 }

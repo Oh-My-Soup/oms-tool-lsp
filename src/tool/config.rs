@@ -66,8 +66,9 @@ pub struct LspToolConfig {
     pub parent_capabilities: Option<CapabilitySet>,
     /// Optional 6-layer [`AuthorityLayers`] evaluated via [`oms_kernel::admit_capability`].
     pub authority_layers: Option<AuthorityLayers>,
-    /// When `true`, empty `invocation.granted_capabilities` is also denied unless
-    /// `parent_capabilities` or `authority_layers` was explicitly provided.
+    /// When `true`, empty `invocation.granted_capabilities` is also denied for confined server
+    /// starts and queries. Starting an unconfined (`CleanEnvProcess`) server always requires
+    /// explicit full invocation grants regardless of this flag.
     pub require_invocation_grants: bool,
 }
 
