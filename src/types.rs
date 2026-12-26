@@ -197,10 +197,10 @@ impl DiagnosticsLedger {
 
         for diag in &diagnostics {
             match diag.severity.unwrap_or(DiagnosticSeverity::Error) {
-                DiagnosticSeverity::Error => error_count += 1,
-                DiagnosticSeverity::Warning => warning_count += 1,
-                DiagnosticSeverity::Information => info_count += 1,
-                DiagnosticSeverity::Hint => hint_count += 1,
+                DiagnosticSeverity::Error => error_count = error_count.saturating_add(1),
+                DiagnosticSeverity::Warning => warning_count = warning_count.saturating_add(1),
+                DiagnosticSeverity::Information => info_count = info_count.saturating_add(1),
+                DiagnosticSeverity::Hint => hint_count = hint_count.saturating_add(1),
             }
             let id_key = diag.identity_key();
             let is_new = prev_seen.is_none_or(|seen| !seen.contains(&id_key));
@@ -230,6 +230,33 @@ impl DiagnosticsLedger {
         };
         self.entries.insert(uri, snapshot.clone());
         snapshot
+    }
+
+    /// Remove any tracked diagnostics and deduplication state for a normalized `file://` URI
+    /// (for example when a document is closed, deleted, or renamed away).
+    ///
+    /// Returns `true` if any ledger entry or deduplication state was removed.
+    pub fn clear(&mut self, uri: &str) -> bool {
+        let removed_entry = self.entries.remove(uri).is_some();
+        let removed_seen = self.seen_identities.remove(uri).is_some();
+        if removed_entry || removed_seen {
+            self.seq = self.seq.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove a tracked snapshot for `uri` only if its `update_seq` is at or before `max_seq`.
+    ///
+    /// Used when reopening a document to discard pre-open diagnostics without disturbing reports
+    /// published in response to the reopen.
+    pub(crate) fn clear_if_at_or_before(&mut self, uri: &str, max_seq: u64) -> bool {
+        let is_stale = self
+            .entries
+            .get(uri)
+            .is_some_and(|snapshot| snapshot.update_seq <= max_seq);
+        if is_stale { self.clear(uri) } else { false }
     }
 
     /// Query the latest diagnostics snapshot for a normalized `file://` URI.
@@ -335,7 +362,8 @@ pub enum ProposedFileOperation {
 /// Guarantees:
 /// - **Zero direct filesystem mutation** by `oms-tool-lsp`.
 /// - Every target URI (including `oldUri` and `newUri` on renames) has been lexically and
-///   canonically verified to lie inside `workspace_root` and outside protected `.git/` metadata.
+///   canonically verified to lie inside `workspace_root` and outside protected `.git`/`.oms`/`.oms-*`
+///   reserved metadata.
 /// - Every text edit batch is validated free of snippet injection (`insertTextFormat == 2`)
 ///   and free of overlapping ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,8 +375,8 @@ pub struct WorkspaceEditProposal {
 
 impl WorkspaceEditProposal {
     /// Validate and construct an immutable [`WorkspaceEditProposal`] from an untrusted server
-    /// [`RawWorkspaceEdit`], failing closed if ANY URI escapes `workspace_root`, touches `.git`,
-    /// uses snippet edits, or contains overlapping edit ranges.
+    /// [`RawWorkspaceEdit`], failing closed if ANY URI escapes `workspace_root`, touches reserved
+    /// `.git`/`.oms`/`.oms-*` metadata, uses snippet edits, or contains overlapping edit ranges.
     pub fn from_raw(workspace: &WorkspaceRoot, raw: &RawWorkspaceEdit) -> Result<Self, LspError> {
         let mut operations = Vec::new();
         let mut touched_set = BTreeSet::new();
@@ -587,4 +615,201 @@ pub fn sort_and_validate_text_edits(edits: Vec<TextEdit>) -> Result<Vec<TextEdit
     }
 
     Ok(unique)
+}
+
+/// LSP `FormattingOptions` passed to `textDocument/formatting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattingOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+}
+
+impl Default for FormattingOptions {
+    fn default() -> Self {
+        Self {
+            tab_size: 4,
+            insert_spaces: true,
+            trim_trailing_whitespace: None,
+            insert_final_newline: None,
+            trim_final_newlines: None,
+        }
+    }
+}
+
+/// Immutable file-rename proposal returned by `rename_file` (`workspace/willRenameFiles`
+/// edits combined with the validated file move operation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRenameProposal {
+    pub old_uri: String,
+    pub old_relative_path: String,
+    pub new_uri: String,
+    pub new_relative_path: String,
+    pub will_rename_supported: bool,
+    pub proposal: WorkspaceEditProposal,
+}
+
+/// Well-known LSP 3.17 server capability features summarized by `capabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspCapabilityFeature {
+    Hover,
+    Definition,
+    TypeDefinition,
+    Implementation,
+    References,
+    DocumentSymbol,
+    WorkspaceSymbol,
+    CodeAction,
+    Rename,
+    Formatting,
+    WillRenameFiles,
+    PullDiagnostics,
+    WorkspaceDiagnostics,
+}
+
+/// Structured capability summary returned by `capabilities`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LspCapabilitiesSummary {
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub supported_features: Vec<LspCapabilityFeature>,
+    pub raw_capabilities: serde_json::Value,
+}
+
+impl LspCapabilitiesSummary {
+    /// Extract a structured capability summary from raw LSP `ServerCapabilities` JSON.
+    pub fn from_initialize(
+        server_name: Option<String>,
+        server_version: Option<String>,
+        raw_capabilities: serde_json::Value,
+    ) -> Self {
+        let mut features = Vec::new();
+        let checks = [
+            ("hoverProvider", LspCapabilityFeature::Hover),
+            ("definitionProvider", LspCapabilityFeature::Definition),
+            (
+                "typeDefinitionProvider",
+                LspCapabilityFeature::TypeDefinition,
+            ),
+            (
+                "implementationProvider",
+                LspCapabilityFeature::Implementation,
+            ),
+            ("referencesProvider", LspCapabilityFeature::References),
+            (
+                "documentSymbolProvider",
+                LspCapabilityFeature::DocumentSymbol,
+            ),
+            (
+                "workspaceSymbolProvider",
+                LspCapabilityFeature::WorkspaceSymbol,
+            ),
+            ("codeActionProvider", LspCapabilityFeature::CodeAction),
+            ("renameProvider", LspCapabilityFeature::Rename),
+            (
+                "documentFormattingProvider",
+                LspCapabilityFeature::Formatting,
+            ),
+            ("diagnosticProvider", LspCapabilityFeature::PullDiagnostics),
+        ];
+        for (key, feature) in checks {
+            if is_capability_enabled(raw_capabilities.get(key)) {
+                features.push(feature);
+            }
+        }
+        if is_capability_enabled(raw_capabilities.pointer("/workspace/fileOperations/willRename")) {
+            features.push(LspCapabilityFeature::WillRenameFiles);
+        }
+        if raw_capabilities
+            .pointer("/diagnosticProvider/workspaceDiagnostics")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            features.push(LspCapabilityFeature::WorkspaceDiagnostics);
+        }
+        Self {
+            server_name,
+            server_version,
+            supported_features: features,
+            raw_capabilities,
+        }
+    }
+
+    /// Returns `true` if `feature` is advertised by the language server.
+    pub fn supports(&self, feature: LspCapabilityFeature) -> bool {
+        self.supported_features.contains(&feature)
+    }
+}
+
+fn is_capability_enabled(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(serde_json::Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
+/// Lifecycle state of an [`crate::LspMuxClient`] reported by `status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspClientState {
+    NotInitialized,
+    Ready,
+    Interrupted,
+    ShutDown,
+    Revoked,
+    Disconnected,
+}
+
+/// Point-in-time status snapshot for one [`crate::LspMuxClient`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspClientStatus {
+    pub state: LspClientState,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub pid: Option<u32>,
+    pub open_document_count: usize,
+    pub tracked_diagnostic_files: usize,
+    pub total_errors: usize,
+    pub total_warnings: usize,
+}
+
+/// Outcome of reconciling one workspace document from disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    /// Previously unopened disk file was opened via `textDocument/didOpen`.
+    Opened { version: i64 },
+    /// Previously open file changed externally on disk and was synced via `textDocument/didChange`.
+    Changed { version: i64 },
+    /// Previously open disk file was removed from disk and closed via `textDocument/didClose`.
+    Closed,
+    /// Open document already matches current disk state (or intentional in-memory overlay).
+    Unchanged,
+    /// Unopened target does not exist on disk.
+    NotOnDisk,
+}
+
+/// Summary of reconciling all open documents against disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileSummary {
+    pub updated_count: usize,
+    pub closed_count: usize,
+    pub unchanged_count: usize,
+}
+
+/// Outcome of reloading a language server configuration & open document overlays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspReloadResult {
+    pub server_name: Option<String>,
+    pub method: String,
+    pub restarted: bool,
+    pub reconciled: ReconcileSummary,
 }

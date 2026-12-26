@@ -5,7 +5,9 @@
 //! so it runs cleanly inside `oms-confinement` (Landlock + seccomp-BPF).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::indexing_slicing, reason = "test code")]
+#![expect(clippy::indexing_slicing, reason = "test code")]
+
+mod cli_modes;
 
 use std::{
     collections::BTreeMap,
@@ -122,11 +124,24 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
                 "textDocumentSync": 1,
                 "hoverProvider": true,
                 "definitionProvider": true,
+                "typeDefinitionProvider": true,
+                "implementationProvider": true,
                 "referencesProvider": true,
                 "documentSymbolProvider": true,
                 "workspaceSymbolProvider": true,
+                "documentFormattingProvider": true,
                 "codeActionProvider": true,
                 "renameProvider": true,
+                "workspace": {
+                    "fileOperations": {
+                        "willRename": {
+                            "filters": [{ "pattern": { "glob": "**/*" } }]
+                        },
+                        "didRename": {
+                            "filters": [{ "pattern": { "glob": "**/*" } }]
+                        }
+                    }
+                }
             });
             if state.pull_diagnostics {
                 caps["diagnosticProvider"] = json!({
@@ -148,7 +163,10 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
             write_frame(out, &resp)?;
         }
 
-        "initialized" => {}
+        "initialized"
+        | "textDocument/didSave"
+        | "workspace/didChangeConfiguration"
+        | "workspace/didRenameFiles" => {}
 
         "textDocument/didOpen" => {
             if let Some(td) = params.get("textDocument") {
@@ -279,6 +297,12 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
             write_frame(out, &resp)?;
         }
 
+        "textDocument/didClose" => {
+            if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
+                state.docs.remove(uri);
+            }
+        }
+
         "textDocument/definition" => {
             let uri = params
                 .pointer("/textDocument/uri")
@@ -294,6 +318,199 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
                         "end": { "line": 0, "character": 18 }
                     }
                 }]
+            });
+            write_frame(out, &resp)?;
+        }
+
+        "textDocument/typeDefinition" => {
+            let uri = params
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": [{
+                    "targetUri": uri,
+                    "targetRange": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 24 }
+                    },
+                    "targetSelectionRange": {
+                        "start": { "line": 0, "character": 7 },
+                        "end": { "line": 0, "character": 17 }
+                    }
+                }]
+            });
+            write_frame(out, &resp)?;
+        }
+
+        "textDocument/implementation" => {
+            let uri = params
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": [{
+                    "uri": uri,
+                    "range": {
+                        "start": { "line": 2, "character": 0 },
+                        "end": { "line": 2, "character": 20 }
+                    }
+                }]
+            });
+            write_frame(out, &resp)?;
+        }
+
+        "textDocument/declaration" => {
+            let uri = params
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "uri": uri,
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 10 }
+                    }
+                }
+            });
+            write_frame(out, &resp)?;
+        }
+
+        "rust-analyzer/expandMacro" => {
+            let uri = params
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "name": "mock_macro",
+                    "expansion": format!("// expanded for {uri}")
+                }
+            });
+            write_frame(out, &resp)?;
+        }
+
+        "textDocument/formatting" => {
+            let uri = params
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut edits = Vec::new();
+            if let Some(doc) = state.docs.get(uri) {
+                for (line_idx, line_str) in doc.text.lines().enumerate() {
+                    if let Some(col) = line_str.find("FORMAT_ME") {
+                        edits.push(json!({
+                            "range": {
+                                "start": { "line": line_idx, "character": col },
+                                "end": { "line": line_idx, "character": col + "FORMAT_ME".len() }
+                            },
+                            "newText": "FORMATTED_OK"
+                        }));
+                    }
+                }
+            }
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": edits,
+            });
+            write_frame(out, &resp)?;
+        }
+
+        "workspace/willRenameFiles" => {
+            let old_uri = params
+                .pointer("/files/0/oldUri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let new_uri = params
+                .pointer("/files/0/newUri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+
+            let edit = if new_uri.contains("__malicious_etc_passwd__") {
+                json!({
+                    "changes": {
+                        "file:///etc/passwd": [{
+                            "range": {
+                                "start": { "line": 0, "character": 0 },
+                                "end": { "line": 0, "character": 4 }
+                            },
+                            "newText": "pwned"
+                        }]
+                    }
+                })
+            } else if new_uri.contains("__malicious_git_config__") {
+                json!({
+                    "documentChanges": [{
+                        "textDocument": {
+                            "uri": format!("{}/.git/config", state.root_uri),
+                            "version": 1
+                        },
+                        "edits": [{
+                            "range": {
+                                "start": { "line": 0, "character": 0 },
+                                "end": { "line": 0, "character": 0 }
+                            },
+                            "newText": "# evil\n"
+                        }]
+                    }]
+                })
+            } else {
+                // Rewrite an import line in any other open document referencing the old stem.
+                let old_stem = old_uri
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.strip_suffix(".rs"))
+                    .unwrap_or("old_mod");
+                let new_stem = new_uri
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.strip_suffix(".rs"))
+                    .unwrap_or("new_mod");
+                let mut doc_changes = Vec::new();
+                for (doc_uri, doc) in &state.docs {
+                    if doc_uri == old_uri {
+                        continue;
+                    }
+                    let mut edits = Vec::new();
+                    for (line_idx, line_str) in doc.text.lines().enumerate() {
+                        if let Some(col) = line_str.find(old_stem) {
+                            edits.push(json!({
+                                "range": {
+                                    "start": { "line": line_idx, "character": col },
+                                    "end": { "line": line_idx, "character": col + old_stem.len() }
+                                },
+                                "newText": new_stem
+                            }));
+                        }
+                    }
+                    if !edits.is_empty() {
+                        doc_changes.push(json!({
+                            "textDocument": { "uri": doc_uri, "version": doc.version },
+                            "edits": edits
+                        }));
+                    }
+                }
+                if doc_changes.is_empty() {
+                    Value::Null
+                } else {
+                    json!({ "documentChanges": doc_changes })
+                }
+            };
+
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": edit,
             });
             write_frame(out, &resp)?;
         }
@@ -561,7 +778,7 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
 
         "shutdown" if env::args().any(|arg| arg == "--ignore-shutdown") => {}
 
-        "shutdown" => {
+        "rust-analyzer/reloadWorkspace" | "shutdown" => {
             let resp = json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -593,6 +810,10 @@ fn handle_message<W: Write>(state: &mut MockState, msg: &Value, out: &mut W) -> 
 }
 
 fn main() {
+    if let Some(code) = cli_modes::maybe_run_mock_cli_mode() {
+        std::process::exit(code);
+    }
+
     let mut pull_diagnostics = false;
     let mut emit_oversize_on_hover = false;
 

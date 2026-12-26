@@ -9,8 +9,9 @@
 //! - Every resolved path must be lexically contained beneath the normalized `workspace_root`,
 //!   and if `workspace_root` exists on disk, the deepest existing ancestor is canonicalized
 //!   to prevent symlink escape outside the authorized workspace.
-//! - `WorkspaceEditProposal` targets additionally forbid `.git` repository metadata components
-//!   so a malicious LSP server cannot propose edits to `.git/config` or `.git/hooks/*`.
+//! - `WorkspaceEditProposal` targets additionally forbid reserved `.git`, `.oms`, and `.oms-*`
+//!   metadata components so a malicious LSP server cannot propose edits to `.git/config`,
+//!   `.git/hooks/*`, `.oms/config.toml`, or `.oms-*` metadata files.
 
 #[cfg(unix)]
 mod unix;
@@ -20,7 +21,7 @@ mod windows;
 use std::path::{Component, Path, PathBuf};
 
 use oms_platform_fs_safe::{
-    WorkspaceBoundary, WorkspacePathError, check_path_text, names::is_git_dir_name,
+    WorkspaceBoundary, WorkspacePathError, check_path_text, is_reserved_metadata_component,
     normalize_without_parent,
 };
 use oms_platform_user::canonicalize;
@@ -64,16 +65,7 @@ impl WorkspaceRoot {
     pub fn resolve_contained(&self, raw_uri_or_path: &str) -> Result<ContainedUri, LspError> {
         let trimmed =
             check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
-        let path = if let Some(rest) = trimmed.strip_prefix("file://") {
-            parse_file_uri_body(trimmed, rest)?
-        } else if trimmed.contains("://") {
-            return Err(LspError::OutsideWorkspace {
-                target: raw_uri_or_path.to_owned(),
-                reason: "only `file://` URIs are permitted".to_owned(),
-            });
-        } else {
-            PathBuf::from(trimmed)
-        };
+        let path = parse_uri_or_path(raw_uri_or_path, trimmed)?;
         let contained = self
             .boundary
             .resolve(&path)
@@ -94,10 +86,7 @@ impl WorkspaceRoot {
     pub fn relative_without_io(&self, raw_uri_or_path: &str) -> Result<String, LspError> {
         let text =
             check_path_text(raw_uri_or_path).map_err(|error| path_error(error, raw_uri_or_path))?;
-        let path = match text.strip_prefix("file://") {
-            Some(rest) => parse_file_uri_body(text, rest)?,
-            None => PathBuf::from(text),
-        };
+        let path = parse_uri_or_path(raw_uri_or_path, text)?;
         self.boundary
             .relative_without_io(&path)
             .map(|relative| components_to_slash_string(&relative))
@@ -113,9 +102,10 @@ impl WorkspaceRoot {
     /// Strictly validate a server-supplied target URI inside a `WorkspaceEdit`.
     ///
     /// Requires an explicit `file://` URI contained within `workspace_root`, forbids `..`,
-    /// forbids editing the workspace root directory itself, and forbids `.git` metadata paths
-    /// (such as `.git/config` or `.git/hooks/*`) on BOTH lexical and canonicalized paths so
-    /// intra-workspace symlinks cannot target `.git` metadata.
+    /// forbids editing the workspace root directory itself, and forbids reserved `.git`, `.oms`,
+    /// and `.oms-*` metadata paths (such as `.git/config`, `.git/hooks/*`, `.oms/config.toml`,
+    /// or `.oms-meta.json`) on BOTH lexical and canonicalized paths so intra-workspace symlinks
+    /// cannot target protected metadata.
     pub fn validate_edit_target_uri(&self, raw_uri: &str) -> Result<ContainedUri, LspError> {
         let trimmed = raw_uri.trim();
         if !trimmed.starts_with("file://") {
@@ -130,7 +120,7 @@ impl WorkspaceRoot {
                 "WorkspaceEdit target cannot be the workspace root directory itself".to_owned(),
             ));
         }
-        check_no_git_segment(&contained.relative_path, raw_uri)?;
+        check_no_reserved_metadata_segment(&contained.relative_path, raw_uri)?;
 
         if let Some(canon_root) = self.boundary.canonical_root() {
             let canon_full =
@@ -152,7 +142,7 @@ impl WorkspaceRoot {
                     "WorkspaceEdit target canonicalizes to workspace root directory".to_owned(),
                 ));
             }
-            check_no_git_segment(&canon_rel_slash, raw_uri)?;
+            check_no_reserved_metadata_segment(&canon_rel_slash, raw_uri)?;
         }
 
         Ok(contained)
@@ -200,6 +190,26 @@ pub fn file_uri_to_path(uri: &str) -> Result<PathBuf, LspError> {
         });
     };
     parse_file_uri_body(uri, rest)
+}
+
+/// Returns `true` when `text` begins with the RFC 3986 `file:` URI scheme in any ASCII case.
+pub(crate) fn has_file_scheme(text: &str) -> bool {
+    text.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+}
+
+fn parse_uri_or_path(raw_uri_or_path: &str, trimmed: &str) -> Result<PathBuf, LspError> {
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        parse_file_uri_body(trimmed, rest)
+    } else if has_file_scheme(trimmed) || trimmed.contains("://") {
+        Err(LspError::OutsideWorkspace {
+            target: raw_uri_or_path.to_owned(),
+            reason: "only canonical lowercase `file://` URIs are permitted".to_owned(),
+        })
+    } else {
+        Ok(PathBuf::from(trimmed))
+    }
 }
 
 fn parse_file_uri_body(full_uri: &str, after_scheme: &str) -> Result<PathBuf, LspError> {
@@ -263,12 +273,20 @@ fn path_error(error: WorkspacePathError, target: &str) -> LspError {
     }
 }
 
-fn check_no_git_segment(relative_slash: &str, raw_uri: &str) -> Result<(), LspError> {
+pub(crate) fn check_no_reserved_metadata_segment(
+    relative_slash: &str,
+    raw_uri: &str,
+) -> Result<(), LspError> {
     for segment in relative_slash.split('/') {
-        if is_git_dir_name(segment) {
+        let stripped = segment
+            .split(':')
+            .next()
+            .unwrap_or(segment)
+            .trim_end_matches(['.', ' ']);
+        if is_reserved_metadata_component(segment) || is_reserved_metadata_component(stripped) {
             return Err(LspError::ProtectedWorkspacePath {
                 target: raw_uri.to_owned(),
-                reason: "WorkspaceEdit proposals targeting `.git` metadata are forbidden"
+                reason: "WorkspaceEdit proposals targeting reserved `.git`/`.oms` metadata are forbidden"
                     .to_owned(),
             });
         }
@@ -400,15 +418,17 @@ pub fn infer_language_id(path: &Path) -> &'static str {
         "tsx" => "typescriptreact",
         "js" | "mjs" | "cjs" => "javascript",
         "jsx" => "javascriptreact",
-        "py" => "python",
+        "py" | "pyi" => "python",
         "go" => "go",
         "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "mm" => "cpp",
         "java" => "java",
         "kt" | "kts" => "kotlin",
         "cs" => "csharp",
         "swift" => "swift",
-        "rb" => "ruby",
+        "rb" | "rake" | "gemspec" | "erb" => "ruby",
+        "ex" | "exs" | "heex" | "eex" => "elixir",
+        "nix" => "nix",
         "php" => "php",
         "lua" => "lua",
         "zig" => "zig",
@@ -418,7 +438,8 @@ pub fn infer_language_id(path: &Path) -> &'static str {
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
         "json" => "json",
-        "md" => "markdown",
+        "jsonc" => "jsonc",
+        "md" | "markdown" => "markdown",
         _ => "plaintext",
     }
 }

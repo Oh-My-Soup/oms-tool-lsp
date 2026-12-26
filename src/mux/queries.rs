@@ -1,14 +1,23 @@
-//! Questions about the code: hover, navigation, symbols, code actions and renames.
+//! Questions about the code: hover, navigation, symbols, code actions, renames,
+//! formatting, file renames, and bounded raw LSP requests.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::LspMuxClient;
+use super::{
+    LspMuxClient,
+    raw_request::{
+        MAX_RAW_REQUEST_PAYLOAD_BYTES, validate_raw_lsp_method, validate_raw_request_params,
+    },
+};
 use crate::{
     error::LspError,
     types::{
-        CodeActionProposal, DocumentSymbol, HoverInfo, Location, LocationLink, Position, Range,
-        RawWorkspaceEdit, SymbolInformation, WorkspaceEditProposal,
+        CodeActionProposal, DocumentSymbol, FileRenameProposal, FormattingOptions, HoverInfo,
+        Location, LocationLink, Position, ProposedFileOperation, Range, RawWorkspaceEdit,
+        SymbolInformation, TextEdit, WorkspaceEditProposal, sort_and_validate_text_edits,
     },
     uri::ContainedUri,
 };
@@ -29,6 +38,7 @@ impl LspMuxClient {
         position: Position,
     ) -> Result<Option<HoverInfo>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let resp = self
             .send_request(
                 "textDocument/hover",
@@ -57,9 +67,52 @@ impl LspMuxClient {
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let resp = self
             .send_request(
                 "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": contained.uri },
+                    "position": position,
+                }),
+            )
+            .await?;
+
+        self.parse_locations_response(resp)
+    }
+
+    /// Query `textDocument/typeDefinition` and return workspace-validated locations.
+    pub async fn type_definition(
+        &self,
+        uri_or_path: &str,
+        position: Position,
+    ) -> Result<Vec<Location>, LspError> {
+        let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
+        let resp = self
+            .send_request(
+                "textDocument/typeDefinition",
+                json!({
+                    "textDocument": { "uri": contained.uri },
+                    "position": position,
+                }),
+            )
+            .await?;
+
+        self.parse_locations_response(resp)
+    }
+
+    /// Query `textDocument/implementation` and return workspace-validated locations.
+    pub async fn implementation(
+        &self,
+        uri_or_path: &str,
+        position: Position,
+    ) -> Result<Vec<Location>, LspError> {
+        let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
+        let resp = self
+            .send_request(
+                "textDocument/implementation",
                 json!({
                     "textDocument": { "uri": contained.uri },
                     "position": position,
@@ -78,6 +131,7 @@ impl LspMuxClient {
         include_declaration: bool,
     ) -> Result<Vec<Location>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let resp = self
             .send_request(
                 "textDocument/references",
@@ -100,6 +154,7 @@ impl LspMuxClient {
         uri_or_path: &str,
     ) -> Result<DocumentSymbolsResult, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let resp = self
             .send_request(
                 "textDocument/documentSymbol",
@@ -139,6 +194,7 @@ impl LspMuxClient {
     /// 9. `workspace_symbols`: Query `workspace/symbol`, filtering out any symbol whose
     ///    `location.uri` resolves outside the authorized workspace root.
     pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<SymbolInformation>, LspError> {
+        self.reconcile_open_documents_from_disk().await?;
         let resp = self
             .send_request("workspace/symbol", json!({ "query": query }))
             .await?;
@@ -173,9 +229,11 @@ impl LspMuxClient {
         only_kinds: Option<Vec<String>>,
     ) -> Result<Vec<CodeActionProposal>, LspError> {
         let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let file_diags = {
-            let ledger = self.connection.lock_ledger();
-            ledger
+            let state = self.connection.lock_diagnostics();
+            state
+                .ledger
                 .get(&contained.uri)
                 .map_or_default(|snapshot| snapshot.diagnostics.clone())
         };
@@ -267,6 +325,7 @@ impl LspMuxClient {
             ));
         }
         let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
         let resp = self
             .send_request(
                 "textDocument/rename",
@@ -290,6 +349,175 @@ impl LspMuxClient {
             LspError::InvalidWorkspaceEdit(format!("invalid WorkspaceEdit from rename: {error}"))
         })?;
         WorkspaceEditProposal::from_raw(&self.workspace, &raw_edit)
+    }
+
+    /// Query `workspace/willRenameFiles` and build an immutable, workspace-contained
+    /// [`FileRenameProposal`] combining server-computed reference edits with the file move
+    /// operation, without mutating disk.
+    ///
+    /// Fails closed if source, destination, or ANY server-returned edit targets a path outside
+    /// `workspace_root` or inside `.git/`.
+    pub async fn rename_file(
+        &self,
+        old_uri_or_path: &str,
+        new_uri_or_path: &str,
+    ) -> Result<FileRenameProposal, LspError> {
+        let old_resolved = self.workspace.resolve_contained(old_uri_or_path)?;
+        let old_contained = self.workspace.validate_edit_target_uri(&old_resolved.uri)?;
+        let new_resolved = self.workspace.resolve_contained(new_uri_or_path)?;
+        let new_contained = self.workspace.validate_edit_target_uri(&new_resolved.uri)?;
+
+        if old_contained.uri == new_contained.uri {
+            return Err(LspError::InvalidArgument(
+                "rename_file source and destination must differ".to_owned(),
+            ));
+        }
+
+        self.reconcile_open_documents_from_disk().await?;
+
+        let answer = self
+            .send_request(
+                "workspace/willRenameFiles",
+                json!({
+                    "files": [{
+                        "oldUri": old_contained.uri,
+                        "newUri": new_contained.uri,
+                    }]
+                }),
+            )
+            .await;
+
+        let (mut proposal, will_rename_supported) = match answer {
+            Ok(Value::Null) => (
+                WorkspaceEditProposal {
+                    operations: Vec::new(),
+                    touched_files: Vec::new(),
+                    total_text_edits: 0,
+                },
+                true,
+            ),
+            Ok(edit_value) => {
+                let raw_edit: RawWorkspaceEdit =
+                    serde_json::from_value(edit_value).map_err(|error| {
+                        LspError::InvalidWorkspaceEdit(format!(
+                            "invalid WorkspaceEdit from workspace/willRenameFiles: {error}"
+                        ))
+                    })?;
+                (
+                    WorkspaceEditProposal::from_raw(&self.workspace, &raw_edit)?,
+                    true,
+                )
+            }
+            Err(LspError::ServerRpc { code: -32601, .. }) => (
+                WorkspaceEditProposal {
+                    operations: Vec::new(),
+                    touched_files: Vec::new(),
+                    total_text_edits: 0,
+                },
+                false,
+            ),
+            Err(error) => return Err(error),
+        };
+
+        let already_has_move = proposal.operations.iter().any(|op| {
+            matches!(
+                op,
+                ProposedFileOperation::RenameFile {
+                    old_uri,
+                    new_uri,
+                    ..
+                } if old_uri == &old_contained.uri && new_uri == &new_contained.uri
+            )
+        });
+        if !already_has_move {
+            proposal.operations.push(ProposedFileOperation::RenameFile {
+                old_uri: old_contained.uri.clone(),
+                old_relative_path: old_contained.relative_path.clone(),
+                new_uri: new_contained.uri.clone(),
+                new_relative_path: new_contained.relative_path.clone(),
+                overwrite: false,
+                ignore_if_exists: false,
+            });
+        }
+
+        let mut touched: BTreeSet<String> = proposal.touched_files.into_iter().collect();
+        touched.insert(old_contained.relative_path.clone());
+        touched.insert(new_contained.relative_path.clone());
+        proposal.touched_files = touched.into_iter().collect();
+
+        Ok(FileRenameProposal {
+            old_uri: old_contained.uri,
+            old_relative_path: old_contained.relative_path,
+            new_uri: new_contained.uri,
+            new_relative_path: new_contained.relative_path,
+            will_rename_supported,
+            proposal,
+        })
+    }
+
+    /// Notify the language server after a file rename has been committed (`textDocument/didClose`
+    /// on the old URI if open + `workspace/didRenameFiles`) and clear any diagnostics still tracked
+    /// under the old URI.
+    pub async fn did_rename_files(
+        &self,
+        old_uri_or_path: &str,
+        new_uri_or_path: &str,
+    ) -> Result<(), LspError> {
+        let old_contained = self.workspace.resolve_contained(old_uri_or_path)?;
+        let new_contained = self.workspace.resolve_contained(new_uri_or_path)?;
+        self.did_close(&old_contained.uri).await?;
+        self.send_notification(
+            "workspace/didRenameFiles",
+            json!({
+                "files": [{
+                    "oldUri": old_contained.uri,
+                    "newUri": new_contained.uri,
+                }]
+            }),
+        )
+        .await?;
+        let docs = self.open_docs.lock().await;
+        if !docs.contains_key(&old_contained.uri) {
+            self.connection.clear_diagnostics(&old_contained.uri);
+        }
+        drop(docs);
+        Ok(())
+    }
+
+    /// Request document formatting edits (`textDocument/formatting`) without mutating disk.
+    pub async fn format_document(
+        &self,
+        uri_or_path: &str,
+        options: &FormattingOptions,
+    ) -> Result<Vec<TextEdit>, LspError> {
+        let contained = self.workspace.resolve_contained(uri_or_path)?;
+        self.reconcile_file_from_disk(&contained.uri).await?;
+        let resp = self
+            .send_request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": contained.uri },
+                    "options": options,
+                }),
+            )
+            .await?;
+
+        if resp.is_null() {
+            return Ok(Vec::new());
+        }
+        let edits: Vec<TextEdit> = serde_json::from_value(resp).map_err(|error| {
+            LspError::Protocol(format!("invalid textDocument/formatting response: {error}"))
+        })?;
+        sort_and_validate_text_edits(edits)
+    }
+
+    /// Execute a bounded raw LSP method request against the allowlist and fail-closed URI validator.
+    pub async fn raw_request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+        let trimmed = method.trim();
+        validate_raw_lsp_method(trimmed, &self.config.extra_allowed_raw_methods)?;
+        let payload_limit = MAX_RAW_REQUEST_PAYLOAD_BYTES.min(self.config.max_frame_bytes);
+        validate_raw_request_params(&self.workspace, &params, payload_limit)?;
+        self.send_request(trimmed, params).await
     }
 
     fn parse_locations_response(&self, resp: Value) -> Result<Vec<Location>, LspError> {

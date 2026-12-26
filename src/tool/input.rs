@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::{
     error::LspError,
+    mux::LspMuxClient,
     types::{Position, Range},
 };
 
@@ -18,11 +19,18 @@ pub(super) enum LspOp {
     Diagnostics,
     Hover,
     Definition,
+    TypeDefinition,
+    Implementation,
     References,
     DocumentSymbols,
     WorkspaceSymbols,
     CodeAction,
     Rename,
+    RenameFile,
+    Status,
+    Reload,
+    Capabilities,
+    Request,
     Shutdown,
 }
 
@@ -45,6 +53,8 @@ pub(super) struct LspToolInput {
     #[serde(default)]
     pub(super) character: Option<u32>,
     #[serde(default)]
+    pub(super) symbol: Option<String>,
+    #[serde(default)]
     pub(super) end_line: Option<u32>,
     #[serde(default)]
     pub(super) end_character: Option<u32>,
@@ -56,6 +66,14 @@ pub(super) struct LspToolInput {
     pub(super) new_name: Option<String>,
     #[serde(default)]
     pub(super) only: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) method: Option<String>,
+    #[serde(default)]
+    pub(super) params: Option<Value>,
+    #[serde(default)]
+    pub(super) payload: Option<String>,
+    #[serde(default)]
+    pub(super) restart: Option<bool>,
 }
 
 impl LspToolInput {
@@ -77,18 +95,95 @@ impl LspToolInput {
 
     pub(super) fn position(&self, op_name: &str) -> Result<Position, LspError> {
         let line = self.line.ok_or_else(|| {
-            LspError::InvalidArgument(format!("LSP `{op_name}` requires 0-based `line`"))
+            LspError::InvalidArgument(format!(
+                "LSP `{op_name}` requires 0-based `line` (or `symbol` with optional 1-based `line`)"
+            ))
         })?;
         let character = self.character.unwrap_or(0);
         Ok(Position { line, character })
     }
 
-    pub(super) fn range(&self, op_name: &str) -> Result<Range, LspError> {
-        let start = self.position(op_name)?;
+    /// Resolve a 0-based LSP [`Position`] from either explicit coordinates (`line` + `character`)
+    /// or a symbol locator (`symbol#N` with optional 1-based `line`, resolved in UTF-16 code
+    /// units).
+    pub(super) async fn resolve_position(
+        &self,
+        client: &LspMuxClient,
+        target: &str,
+        op_name: &str,
+    ) -> Result<Position, LspError> {
+        if let Some(symbol_spec) = self.symbol.as_deref() {
+            if self.character.is_some() {
+                return Err(LspError::InvalidArgument(format!(
+                    "LSP `{op_name}` cannot combine explicit `character` with `symbol`"
+                )));
+            }
+            return client
+                .resolve_symbol_position(target, self.line, symbol_spec)
+                .await;
+        }
+        self.position(op_name)
+    }
+
+    pub(super) async fn resolve_range(
+        &self,
+        client: &LspMuxClient,
+        target: &str,
+        op_name: &str,
+    ) -> Result<Range, LspError> {
+        let start = self.resolve_position(client, target, op_name).await?;
         let end = Position {
             line: self.end_line.unwrap_or(start.line),
             character: self.end_character.unwrap_or(start.character),
         };
         Ok(Range { start, end })
+    }
+
+    pub(super) fn raw_method(&self) -> Result<&str, LspError> {
+        self.method
+            .as_deref()
+            .or(self.query.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                LspError::InvalidArgument(
+                    "LSP `request` requires `method` (or `query`) naming the LSP JSON-RPC method"
+                        .to_owned(),
+                )
+            })
+    }
+
+    /// Resolve the destination path/URI for `rename_file`. Bare names (without `/` or `\`)
+    /// stay in the same directory as `source_relative_path`.
+    pub(super) fn rename_file_destination(
+        &self,
+        source_relative_path: &str,
+    ) -> Result<String, LspError> {
+        let raw_dest = self
+            .new_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|dest| !dest.is_empty())
+            .ok_or_else(|| {
+                LspError::InvalidArgument(
+                    "LSP `rename_file` requires `new_name` (destination filename or workspace path)"
+                        .to_owned(),
+                )
+            })?;
+
+        if crate::uri::has_file_scheme(raw_dest)
+            || raw_dest.contains('/')
+            || raw_dest.contains('\\')
+            || raw_dest.contains("://")
+        {
+            return Ok(raw_dest.to_owned());
+        }
+
+        if let Some((parent, _)) = source_relative_path.rsplit_once(['/', '\\']) {
+            if !parent.is_empty() {
+                return Ok(format!("{parent}/{raw_dest}"));
+            }
+        }
+        Ok(raw_dest.to_owned())
     }
 }
